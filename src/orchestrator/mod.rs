@@ -1054,7 +1054,7 @@ impl Orchestrator {
             .iter()
             .map(|(issue_id, entry)| retrying_view(issue_id, entry))
             .collect();
-        retrying.sort_by(|a, b| a.due_at.cmp(&b.due_at));
+        retrying.sort_by_key(|row| row.due_at);
 
         Snapshot {
             generated_at: Utc::now(),
