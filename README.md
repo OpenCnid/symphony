@@ -1,5 +1,8 @@
 # Symphony
 
+[![CI](https://github.com/OpenCnid/symphony/actions/workflows/ci.yml/badge.svg)](https://github.com/OpenCnid/symphony/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+
 Symphony turns project work into isolated, autonomous implementation runs, so teams manage work
 instead of supervising coding agents.
 
