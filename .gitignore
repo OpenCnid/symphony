@@ -1,0 +1,8 @@
+/target
+**/*.rs.bk
+*.pdb
+
+# Local operator state
+*.log
+workspaces/
+.env

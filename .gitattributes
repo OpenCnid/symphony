@@ -1,0 +1,6 @@
+# Normalize to LF in the repository. The Makefile and the shell hooks embedded in WORKFLOW.md
+# break outright when checked out with CRLF on a POSIX host.
+* text=auto eol=lf
+
+*.png binary
+*.jpg binary
