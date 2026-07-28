@@ -573,8 +573,8 @@ fn build_mcp_configs(operator: &[Json], bridge: Option<&ToolBridge>) -> Vec<Stri
         .collect();
 
     if let Some(bridge) = bridge {
-        if let Ok(exe) = mcp_server_path() {
-            out.push(
+        match mcp_server_path() {
+            Ok(exe) => out.push(
                 json!({
                     "mcpServers": {
                         TRACKER_MCP_SERVER: {
@@ -588,7 +588,14 @@ fn build_mcp_configs(operator: &[Json], bridge: Option<&ToolBridge>) -> Vec<Stri
                     }
                 })
                 .to_string(),
-            );
+            ),
+            // Losing the tracker tools is a real capability loss, and the only symptom otherwise
+            // is an agent that never updates a ticket. Say so rather than degrading in silence.
+            Err(e) => tracing::warn!(
+                outcome = "degraded",
+                reason = %e,
+                "tracker MCP server not found; the agent will run without provider-native tools"
+            ),
         }
     }
     out

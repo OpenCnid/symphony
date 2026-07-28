@@ -22,7 +22,7 @@ use symphony::tracker::{ToolSpec, TrackerAdapter};
 use symphony::util::never_cancelled;
 use symphony::workflow;
 
-use common::{mock_claude_path, yaml_quote, Fixture};
+use common::{mcp_tracker_path, mock_claude_path, yaml_quote, Fixture};
 
 /// Adapter advertising one tool, so bridge wiring can be observed.
 struct ToolAdapter;
@@ -80,6 +80,13 @@ struct Harness {
 
 impl Harness {
     fn new() -> Self {
+        // Point the backend at the tracker MCP server `cargo` just built. Without this the
+        // lookup falls back to `PATH`, which cargo augments with the target directory on Windows
+        // but not on Linux -- so the bridge would be wired on one platform and silently absent on
+        // the other. Every test wants the same value, so setting it process-wide is race-free.
+        static TRACKER: std::sync::Once = std::sync::Once::new();
+        TRACKER.call_once(|| std::env::set_var("SYMPHONY_MCP_TRACKER", mcp_tracker_path()));
+
         let fixture = Fixture::new();
         let workspace_root = fixture.path("workspaces");
         let workspace_path = workspace_root.join("MT-1");
