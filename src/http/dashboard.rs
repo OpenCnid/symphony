@@ -1,69 +1,27 @@
-//! Server-rendered operator dashboard (SPEC.md section 13.7.1).
+//! Server-rendered operator console (SPEC.md section 13.7.1, extended).
 //!
-//! The page is fully self-contained: no external stylesheets, fonts or scripts, so it works on an
-//! air-gapped host. It renders the current snapshot server-side and then refreshes itself from
-//! `/api/v1/state` rather than duplicating state logic.
+//! The page is fully self-contained: CSS and JS are compiled into the binary, so it works on an
+//! air-gapped host with no CDN, no build step and no bundler. The shell is static; the board is
+//! rendered client-side from `/api/v1/state` so the console and the JSON API can never disagree
+//! about runtime state.
+//!
+//! Beyond reporting, the console drives the control endpoints: dragging a card between columns
+//! moves the issue in the tracker, which is what starts and stops work.
 
 use crate::orchestrator::state::Snapshot;
 
-/// Render the dashboard for a snapshot.
+/// Stylesheet, inlined at build time.
+const CSS: &str = include_str!("console.css");
+/// Console script, inlined at build time.
+const JS: &str = include_str!("console.js");
+
+/// Render the console for a snapshot.
+///
+/// The snapshot is embedded so the first paint has real content instead of a loading flash; every
+/// later frame comes from the API. Nothing tracker-controlled is interpolated into HTML — it
+/// travels as JSON and the script writes it with `textContent`.
 pub fn render(snapshot: &Snapshot) -> String {
-    let running_rows = if snapshot.running.is_empty() {
-        r#"<tr class="empty"><td colspan="7">No running sessions</td></tr>"#.to_string()
-    } else {
-        snapshot
-            .running
-            .iter()
-            .map(|row| {
-                format!(
-                    "<tr><td>{}</td><td>{}</td><td>{}</td><td class=\"num\">{}</td><td>{}</td><td class=\"num\">{}</td><td class=\"msg\">{}</td></tr>",
-                    link(&row.issue_identifier, row.issue_url.as_deref()),
-                    escape(&row.state),
-                    escape(row.session_id.as_deref().unwrap_or("-")),
-                    row.turn_count,
-                    escape(row.last_event.as_deref().unwrap_or("-")),
-                    row.tokens.total_tokens,
-                    escape(&row.last_message),
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-
-    let retry_rows = if snapshot.retrying.is_empty() {
-        r#"<tr class="empty"><td colspan="4">No queued retries</td></tr>"#.to_string()
-    } else {
-        snapshot
-            .retrying
-            .iter()
-            .map(|row| {
-                format!(
-                    "<tr><td>{}</td><td class=\"num\">{}</td><td>{}</td><td class=\"msg\">{}</td></tr>",
-                    link(&row.issue_identifier, row.issue_url.as_deref()),
-                    row.attempt,
-                    row.due_at.to_rfc3339(),
-                    escape(row.error.as_deref().unwrap_or("-")),
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-
-    let health = match &snapshot.validation_error {
-        Some(error) => format!(
-            r#"<div class="banner error"><strong>Dispatch blocked.</strong> {}</div>"#,
-            escape(error)
-        ),
-        None => r#"<div class="banner ok">Configuration valid &mdash; dispatch active.</div>"#
-            .to_string(),
-    };
-
-    let rate_limits = match &snapshot.rate_limits {
-        Some(value) => {
-            escape(&serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string()))
-        }
-        None => "none reported".to_string(),
-    };
+    let initial = serde_json::to_string(snapshot).unwrap_or_else(|_| "null".to_string());
 
     format!(
         r##"<!DOCTYPE html>
@@ -72,160 +30,119 @@ pub fn render(snapshot: &Snapshot) -> String {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Symphony</title>
-<style>
-  :root {{
-    color-scheme: light dark;
-    --bg: #f6f7f9; --fg: #16181d; --muted: #5c6370; --card: #ffffff;
-    --line: #dcdfe5; --ok: #1f7a4d; --err: #b3261e; --accent: #2b5bd7;
-  }}
-  @media (prefers-color-scheme: dark) {{
-    :root {{
-      --bg: #12141a; --fg: #e6e8ee; --muted: #99a0ae; --card: #1a1d25;
-      --line: #2b2f3a; --ok: #56d19a; --err: #ff6b61; --accent: #7aa2ff;
-    }}
-  }}
-  * {{ box-sizing: border-box; }}
-  body {{ margin: 0; padding: 1.5rem; background: var(--bg); color: var(--fg);
-         font: 14px/1.5 ui-monospace, "SF Mono", Menlo, Consolas, monospace; }}
-  h1 {{ font-size: 1.25rem; margin: 0 0 .25rem; }}
-  h2 {{ font-size: .95rem; margin: 1.75rem 0 .5rem; text-transform: uppercase;
-        letter-spacing: .08em; color: var(--muted); }}
-  .sub {{ color: var(--muted); margin: 0 0 1rem; }}
-  .banner {{ padding: .6rem .8rem; border-radius: 6px; margin-bottom: 1rem; border: 1px solid var(--line); }}
-  .banner.ok {{ color: var(--ok); }}
-  .banner.error {{ color: var(--err); border-color: var(--err); }}
-  .cards {{ display: grid; gap: .75rem; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); }}
-  .card {{ background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: .8rem; }}
-  .card .k {{ color: var(--muted); font-size: .78rem; text-transform: uppercase; letter-spacing: .06em; }}
-  .card .v {{ font-size: 1.5rem; margin-top: .2rem; }}
-  .scroll {{ overflow-x: auto; background: var(--card); border: 1px solid var(--line); border-radius: 8px; }}
-  table {{ border-collapse: collapse; width: 100%; min-width: 720px; }}
-  th, td {{ text-align: left; padding: .5rem .7rem; border-bottom: 1px solid var(--line); vertical-align: top; }}
-  th {{ color: var(--muted); font-weight: 600; font-size: .78rem; text-transform: uppercase; letter-spacing: .06em; }}
-  tr:last-child td {{ border-bottom: none; }}
-  td.num {{ text-align: right; font-variant-numeric: tabular-nums; }}
-  td.msg {{ color: var(--muted); max-width: 40ch; }}
-  tr.empty td {{ color: var(--muted); text-align: center; }}
-  a {{ color: var(--accent); }}
-  pre {{ background: var(--card); border: 1px solid var(--line); border-radius: 8px;
-         padding: .8rem; overflow-x: auto; margin: 0; }}
-  footer {{ margin-top: 2rem; color: var(--muted); font-size: .8rem; }}
-</style>
+<style>{css}</style>
 </head>
 <body>
-  <h1>Symphony</h1>
-  <p class="sub">generated {generated_at} &middot; poll {poll_interval_ms}ms &middot; max {max_concurrent} concurrent agents</p>
-  {health}
+<header class="top">
+  <div class="brand">sym<span>phony</span></div>
+  <div id="stats"></div>
+  <div class="spacer"></div>
+  <input id="filter" type="search" placeholder="filter  /" aria-label="Filter issues">
+  <button id="open-palette" title="Command palette (Ctrl+K)">&#9889; commands</button>
+  <button id="open-editor" title="Edit WORKFLOW.md (e)">workflow</button>
+</header>
+<div id="banner" class="banner hidden"></div>
 
-  <div class="cards">
-    <div class="card"><div class="k">Running</div><div class="v">{running_count}</div></div>
-    <div class="card"><div class="k">Retrying</div><div class="v">{retry_count}</div></div>
-    <div class="card"><div class="k">Total tokens</div><div class="v">{total_tokens}</div></div>
-    <div class="card"><div class="k">Runtime</div><div class="v">{runtime}</div></div>
+<main>
+  <div id="board"></div>
+  <aside id="detail"></aside>
+</main>
+
+<noscript>
+  <p style="padding:14px">The console needs JavaScript. The JSON API at
+  <code>/api/v1/state</code> works without it.</p>
+</noscript>
+
+<div id="palette" class="overlay hidden">
+  <div class="sheet">
+    <input id="palette-input" type="text" placeholder="Type a command or an issue key..." autocomplete="off">
+    <div id="palette-list"></div>
   </div>
+</div>
 
-  <h2>Running sessions</h2>
-  <div class="scroll"><table>
-    <thead><tr><th>Issue</th><th>State</th><th>Session</th><th class="num">Turns</th><th>Last event</th><th class="num">Tokens</th><th>Message</th></tr></thead>
-    <tbody>{running_rows}</tbody>
-  </table></div>
+<div id="editor" class="overlay hidden">
+  <div class="sheet">
+    <header>
+      <h2>WORKFLOW.md</h2>
+      <span id="editor-status"></span>
+    </header>
+    <textarea id="editor-text" spellcheck="false"></textarea>
+    <footer>
+      <button id="editor-save">save <kbd>Ctrl+S</kbd></button>
+      <button id="editor-close">close</button>
+      <span id="editor-status-hint" class="hint">Saved changes are validated, then hot-reloaded.</span>
+    </footer>
+  </div>
+</div>
 
-  <h2>Retry queue</h2>
-  <div class="scroll"><table>
-    <thead><tr><th>Issue</th><th class="num">Attempt</th><th>Due at</th><th>Error</th></tr></thead>
-    <tbody>{retry_rows}</tbody>
-  </table></div>
+<div id="help" class="overlay hidden">
+  <div class="sheet">
+    <header><h2>Shortcuts</h2></header>
+    <dl class="shortcuts">
+      <dt><kbd>Ctrl</kbd>+<kbd>K</kbd></dt><dd>command palette</dd>
+      <dt><kbd>j</kbd> / <kbd>k</kbd></dt><dd>select next / previous card</dd>
+      <dt><kbd>1</kbd>&hellip;<kbd>9</kbd></dt><dd>move the selected issue to column N</dd>
+      <dt><kbd>d</kbd></dt><dd>dispatch now</dd>
+      <dt><kbd>s</kbd></dt><dd>stop the run</dd>
+      <dt><kbd>r</kbd></dt><dd>fire a queued retry</dd>
+      <dt><kbd>u</kbd></dt><dd>clear a suspension</dd>
+      <dt><kbd>w</kbd></dt><dd>remove the workspace</dd>
+      <dt><kbd>x</kbd></dt><dd>remove the issue</dd>
+      <dt><kbd>e</kbd></dt><dd>edit WORKFLOW.md</dd>
+      <dt><kbd>/</kbd></dt><dd>filter</dd>
+      <dt><kbd>Esc</kbd></dt><dd>close</dd>
+    </dl>
+    <footer><button id="help-close">close</button></footer>
+  </div>
+</div>
 
-  <h2>Rate limits</h2>
-  <pre>{rate_limits}</pre>
+<div id="toasts"></div>
 
-  <footer>Auto-refreshing every 5s from <code>/api/v1/state</code>. Symphony v{version}.</footer>
-
-<script>
-  // The dashboard consumes the same JSON API operators use, so there is one source of truth.
-  setInterval(async () => {{
-    try {{
-      const res = await fetch('/api/v1/state', {{ headers: {{ accept: 'application/json' }} }});
-      if (res.ok) location.reload();
-    }} catch (e) {{ /* the orchestrator is busy or gone; try again next tick */ }}
-  }}, 5000);
-</script>
+<script>window.__SYMPHONY__ = {initial};</script>
+<script>{js}</script>
 </body>
 </html>
 "##,
-        generated_at = escape(&snapshot.generated_at.to_rfc3339()),
-        poll_interval_ms = snapshot.poll_interval_ms,
-        max_concurrent = snapshot.max_concurrent_agents,
-        health = health,
-        running_count = snapshot.counts.running,
-        retry_count = snapshot.counts.retrying,
-        total_tokens = snapshot.codex_totals.total_tokens,
-        runtime = format_duration(snapshot.codex_totals.seconds_running),
-        running_rows = running_rows,
-        retry_rows = retry_rows,
-        rate_limits = rate_limits,
-        version = crate::CLIENT_VERSION,
+        css = CSS,
+        js = JS,
+        initial = escape_script_json(&initial),
     )
 }
 
-/// Render an issue identifier, linking to the tracker when a URL is known.
-fn link(identifier: &str, url: Option<&str>) -> String {
-    match url {
-        // Only http(s) links are emitted so a hostile tracker payload cannot inject `javascript:`.
-        Some(url) if url.starts_with("https://") || url.starts_with("http://") => format!(
-            r#"<a href="{}" rel="noreferrer noopener">{}</a>"#,
-            escape(url),
-            escape(identifier)
-        ),
-        _ => escape(identifier),
-    }
-}
-
-/// Escape text for HTML interpolation.
+/// Make a JSON document safe to embed inside a `<script>` element.
 ///
-/// Issue titles, agent messages and tracker URLs are externally controlled, so everything the
-/// dashboard renders goes through here.
-fn escape(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for c in input.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            _ => out.push(c),
-        }
-    }
-    out
-}
-
-/// Render aggregate runtime seconds as `1h 02m 14s`.
-fn format_duration(seconds: f64) -> String {
-    let total = seconds.max(0.0) as u64;
-    let (h, m, s) = (total / 3600, (total % 3600) / 60, total % 60);
-    if h > 0 {
-        format!("{h}h {m:02}m {s:02}s")
-    } else if m > 0 {
-        format!("{m}m {s:02}s")
-    } else {
-        format!("{s}s")
-    }
+/// The HTML parser ends a script at the literal bytes `</script`, wherever they appear — including
+/// inside a JSON string. A tracker-controlled issue title containing that sequence would otherwise
+/// break out of the script and inject markup, so the closing angle bracket is escaped. `\u003c` is
+/// valid JSON and parses back to the original character.
+fn escape_script_json(json: &str) -> String {
+    json.replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('&', "\\u0026")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::orchestrator::state::{CountsView, TotalsView};
+    use crate::orchestrator::state::{
+        BoardCard, BoardView, CountsView, Snapshot, TokensView, TotalsView,
+    };
     use chrono::Utc;
 
-    fn empty_snapshot() -> Snapshot {
+    fn snapshot_with(cards: Vec<BoardCard>) -> Snapshot {
         Snapshot {
             generated_at: Utc::now(),
             counts: CountsView {
                 running: 0,
                 retrying: 0,
                 suspended: 0,
+            },
+            board: BoardView {
+                active_states: vec!["Todo".into()],
+                terminal_states: vec!["Done".into()],
+                other_states: vec![],
+                cards,
+                capabilities: Default::default(),
             },
             running: vec![],
             retrying: vec![],
@@ -244,43 +161,73 @@ mod tests {
         }
     }
 
+    fn card(identifier: &str, title: &str) -> BoardCard {
+        BoardCard {
+            issue_id: "id".into(),
+            issue_identifier: identifier.into(),
+            title: title.into(),
+            issue_url: None,
+            state: "Todo".into(),
+            status: "idle",
+            dispatchable: true,
+            blocked_by: vec![],
+            labels: vec![],
+            priority: None,
+            session_id: None,
+            turn_count: None,
+            last_message: None,
+            tokens: None::<TokensView>,
+            restart_count: 0,
+            last_error: None,
+            ineligible_reason: None,
+        }
+    }
+
     #[test]
-    fn renders_a_complete_document() {
-        let html = render(&empty_snapshot());
+    fn renders_a_complete_document_with_its_assets_inlined() {
+        let html = render(&snapshot_with(vec![]));
         assert!(html.starts_with("<!DOCTYPE html>"));
-        assert!(html.contains("No running sessions"));
-        assert!(html.contains("No queued retries"));
-        assert!(html.contains("Configuration valid"));
+        assert!(html.trim_end().ends_with("</html>"));
+        // Self-contained: no network fetch can be required to render.
+        assert!(!html.contains("src=\"http"));
+        assert!(!html.contains("href=\"http"));
+        assert!(html.contains("--accent"), "stylesheet was not inlined");
+        assert!(html.contains("__SYMPHONY__"), "state was not embedded");
+        assert!(html.contains("id=\"board\""));
+        assert!(html.contains("id=\"palette\""));
     }
 
     #[test]
-    fn surfaces_validation_errors() {
-        let mut snapshot = empty_snapshot();
-        snapshot.validation_error = Some("missing_workflow_file: nope".into());
+    fn a_hostile_title_cannot_break_out_of_the_embedded_state() {
+        // Tracker content is untrusted (SPEC.md section 15). The HTML parser ends a script at the
+        // literal bytes `</script`, even inside a JSON string, so this is a real injection vector.
+        let hostile = "</script><img src=x onerror=alert(1)>";
+        let html = render(&snapshot_with(vec![card("MT-1", hostile)]));
+
+        // The payload's *text* surviving is fine — it is inert inside a JS string literal. What
+        // must not survive is its punctuation, because that is what would close the script and
+        // open a tag.
+        assert!(!html.contains("</script><img"));
+        assert!(!html.contains("<img"));
+        assert!(html.contains("\\u003c/script\\u003e"));
+    }
+
+    #[test]
+    fn the_embedded_state_round_trips_back_to_the_snapshot() {
+        // Escaping must stay reversible: the console parses this back on first paint.
+        let html = render(&snapshot_with(vec![card("MT-1", "a <b> & c")]));
+        let start = html.find("window.__SYMPHONY__ = ").unwrap() + "window.__SYMPHONY__ = ".len();
+        let end = html[start..].find(";</script>").unwrap() + start;
+
+        let parsed: serde_json::Value = serde_json::from_str(&html[start..end]).unwrap();
+        assert_eq!(parsed["board"]["cards"][0]["title"], "a <b> & c");
+    }
+
+    #[test]
+    fn a_validation_error_is_not_interpolated_into_markup() {
+        let mut snapshot = snapshot_with(vec![]);
+        snapshot.validation_error = Some("<script>bad()</script>".into());
         let html = render(&snapshot);
-        assert!(html.contains("Dispatch blocked"));
-        assert!(html.contains("missing_workflow_file"));
-    }
-
-    #[test]
-    fn escapes_externally_controlled_text() {
-        assert_eq!(
-            escape("<script>&\"x\"</script>"),
-            "&lt;script&gt;&amp;&quot;x&quot;&lt;/script&gt;"
-        );
-    }
-
-    #[test]
-    fn only_http_urls_become_links() {
-        assert!(link("A-1", Some("https://tracker.test/A-1")).contains("<a href="));
-        assert_eq!(link("A-1", Some("javascript:alert(1)")), "A-1");
-        assert_eq!(link("A-1", None), "A-1");
-    }
-
-    #[test]
-    fn formats_runtime() {
-        assert_eq!(format_duration(0.0), "0s");
-        assert_eq!(format_duration(75.0), "1m 15s");
-        assert_eq!(format_duration(3734.0), "1h 02m 14s");
+        assert!(!html.contains("<script>bad()"));
     }
 }

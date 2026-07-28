@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
+use serde::Serialize;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::agent::{self, AgentEvent, AgentEventKind, AttemptRequest};
@@ -24,9 +25,9 @@ use crate::workflow;
 use crate::workspace::WorkspaceManager;
 
 use state::{
-    AttemptsView, CountsView, IssueDetail, OrchestratorState, RefreshAck, RetryEntry, RetryingView,
-    RunningEntry, RunningView, Snapshot, SuspendedView, Termination, TokensView, TotalsView,
-    WorkspaceView,
+    AttemptsView, BoardCard, BoardView, CountsView, IssueDetail, OrchestratorState, RefreshAck,
+    RetryEntry, RetryingView, RunningEntry, RunningView, Snapshot, SuspendedView, Termination,
+    TokensView, TotalsView, WorkspaceView,
 };
 
 /// Fixed delay for the continuation retry scheduled after a clean worker exit.
@@ -144,10 +145,113 @@ pub enum Msg {
     },
     /// Queue an immediate poll + reconciliation cycle.
     RefreshNow(oneshot::Sender<RefreshAck>),
+    /// An operator control action from the console.
+    Control {
+        /// What to do.
+        action: ControlAction,
+        /// Human-readable ticket key the action targets.
+        identifier: String,
+        /// Where to deliver the outcome.
+        reply: oneshot::Sender<Result<ControlOutcome, ControlError>>,
+    },
     /// `WORKFLOW.md` changed on disk.
     WorkflowChanged,
     /// Stop all workers and end the loop.
     Shutdown,
+}
+
+/// An operator action requested through the console (extension).
+///
+/// These are deliberately the same levers the orchestrator already pulls for itself, exposed to a
+/// human: nothing here can put scheduling into a state the poll loop could not reach on its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ControlAction {
+    /// Move the issue to a named tracker state. This is the primary control: state drives dispatch.
+    SetState {
+        /// Target provider-native state name.
+        state_name: String,
+    },
+    /// Stop the live run, if any. The issue stays where it is and may be re-dispatched.
+    Stop,
+    /// Dispatch immediately, without waiting for the next poll.
+    Dispatch,
+    /// Fire a queued retry now instead of at its scheduled time.
+    RetryNow,
+    /// Clear a continuation-guard suspension without moving the issue.
+    Unsuspend,
+    /// Remove the issue's workspace directory from disk.
+    RemoveWorkspace,
+    /// Remove the issue from the tracker entirely.
+    RemoveIssue,
+}
+
+impl ControlAction {
+    /// Stable snake_case name used in logs and the API.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::SetState { .. } => "set_state",
+            Self::Stop => "stop",
+            Self::Dispatch => "dispatch",
+            Self::RetryNow => "retry_now",
+            Self::Unsuspend => "unsuspend",
+            Self::RemoveWorkspace => "remove_workspace",
+            Self::RemoveIssue => "remove_issue",
+        }
+    }
+}
+
+/// What a control action actually did.
+#[derive(Debug, Clone, Serialize)]
+pub struct ControlOutcome {
+    /// The action performed.
+    pub action: &'static str,
+    /// Human-readable ticket key acted on.
+    pub issue_identifier: String,
+    /// Operator-readable description of the effect.
+    pub detail: String,
+    /// False when the action was a no-op because there was nothing to do.
+    pub changed: bool,
+}
+
+/// Why a control action could not be performed.
+#[derive(Debug, Clone)]
+pub enum ControlError {
+    /// No issue with that identifier is in scope.
+    UnknownIssue {
+        /// Human-readable ticket key that was requested.
+        identifier: String,
+    },
+    /// The configured adapter does not support this operation.
+    Unsupported {
+        /// Human-readable detail.
+        message: String,
+    },
+    /// The action was understood but could not be applied.
+    Failed {
+        /// Human-readable detail.
+        message: String,
+    },
+}
+
+impl ControlError {
+    /// Stable, machine-comparable category identifier.
+    pub fn category(&self) -> &'static str {
+        match self {
+            Self::UnknownIssue { .. } => "issue_not_found",
+            Self::Unsupported { .. } => "unsupported_operation",
+            Self::Failed { .. } => "control_failed",
+        }
+    }
+
+    /// Operator-readable message.
+    pub fn message(&self) -> String {
+        match self {
+            Self::UnknownIssue { identifier } => {
+                format!("`{identifier}` is not known to the current runtime state")
+            }
+            Self::Unsupported { message } | Self::Failed { message } => message.clone(),
+        }
+    }
 }
 
 /// Why a synchronous snapshot request could not be served (SPEC.md section 13.3).
@@ -173,9 +277,15 @@ impl SnapshotError {
 #[derive(Clone)]
 pub struct OrchestratorHandle {
     tx: mpsc::UnboundedSender<Msg>,
+    workflow_path: Arc<PathBuf>,
 }
 
 impl OrchestratorHandle {
+    /// Path to the `WORKFLOW.md` this service was started with.
+    pub fn workflow_path(&self) -> &Path {
+        self.workflow_path.as_path()
+    }
+
     /// Request a runtime snapshot.
     pub async fn snapshot(&self, deadline: Duration) -> Result<Snapshot, SnapshotError> {
         self.request(deadline, Msg::Snapshot).await
@@ -198,6 +308,26 @@ impl OrchestratorHandle {
     /// Queue an immediate poll + reconciliation cycle.
     pub async fn refresh(&self, deadline: Duration) -> Result<RefreshAck, SnapshotError> {
         self.request(deadline, Msg::RefreshNow).await
+    }
+
+    /// Perform an operator control action.
+    ///
+    /// The outer `Result` reports whether the orchestrator answered at all; the inner one reports
+    /// what it decided. Actions run on the orchestrator task, so they observe and mutate scheduling
+    /// state under the same single authority as the poll loop.
+    pub async fn control(
+        &self,
+        action: ControlAction,
+        identifier: &str,
+        deadline: Duration,
+    ) -> Result<Result<ControlOutcome, ControlError>, SnapshotError> {
+        let identifier = identifier.to_string();
+        self.request(deadline, move |reply| Msg::Control {
+            action,
+            identifier,
+            reply,
+        })
+        .await
     }
 
     /// Tell the orchestrator that `WORKFLOW.md` changed.
@@ -261,7 +391,10 @@ impl Orchestrator {
             ..Default::default()
         };
 
-        let handle = OrchestratorHandle { tx: tx.clone() };
+        let handle = OrchestratorHandle {
+            tx: tx.clone(),
+            workflow_path: Arc::new(workflow_path.clone()),
+        };
         Ok((
             Self {
                 workflow_path,
@@ -357,6 +490,32 @@ impl Orchestrator {
                 return true;
             }
 
+            Msg::Control {
+                action,
+                identifier,
+                reply,
+            } => {
+                let outcome = self.control(action, &identifier).await;
+                match &outcome {
+                    Ok(ok) => tracing::info!(
+                        issue_identifier = %ok.issue_identifier,
+                        action = ok.action,
+                        changed = ok.changed,
+                        outcome = "completed",
+                        detail = %ok.detail,
+                        "operator control action"
+                    ),
+                    Err(e) => tracing::warn!(
+                        issue_identifier = %identifier,
+                        outcome = "failed",
+                        category = e.category(),
+                        reason = %e.message(),
+                        "operator control action"
+                    ),
+                }
+                let _ = reply.send(outcome);
+            }
+
             Msg::WorkflowChanged => {
                 self.reload_workflow();
             }
@@ -378,10 +537,31 @@ impl Orchestrator {
         }
 
         let active_states = self.effective.config.tracker.active_states.clone();
-        let mut issues = match self
+
+        // One fetch covering active *and* terminal states. `fetch_issues_by_states` takes a list,
+        // so the board comes at no extra provider cost, and dispatch still only ever considers the
+        // active subset below.
+        let mut board_states = active_states.clone();
+        let display_only = self
+            .effective
+            .config
+            .tracker
+            .terminal_states
+            .iter()
+            .chain(self.effective.config.server.board_states.iter());
+        for state in display_only {
+            if !board_states
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(state))
+            {
+                board_states.push(state.clone());
+            }
+        }
+
+        let fetched = match self
             .effective
             .adapter
-            .fetch_issues_by_states(&active_states)
+            .fetch_issues_by_states(&board_states)
             .await
         {
             Ok(issues) => issues,
@@ -395,6 +575,22 @@ impl Orchestrator {
                 return;
             }
         };
+
+        // The board is rebuilt from scratch each tick, so an issue that left scope disappears
+        // instead of lingering as a stale card.
+        self.state.board = fetched
+            .iter()
+            .map(|issue| (issue.id.clone(), issue.clone()))
+            .collect();
+
+        let active: Vec<String> = active_states
+            .iter()
+            .map(|state| crate::model::normalize_state(state))
+            .collect();
+        let mut issues: Vec<Issue> = fetched
+            .into_iter()
+            .filter(|issue| active.contains(&issue.normalized_state()))
+            .collect();
 
         sort_for_dispatch(&mut issues);
 
@@ -485,6 +681,66 @@ impl Orchestrator {
             return false;
         }
         self.state.running_in_state(&issue.state) < config.agent.limit_for_state(&issue.state)
+    }
+
+    /// Why an issue is not being dispatched, in the same order `should_dispatch` decides.
+    ///
+    /// "Nothing is happening and I cannot tell why" is the question an operator actually has in
+    /// front of a board, so the console gets the reason rather than having to infer it from a
+    /// combination of state, labels, counts and configuration it cannot all see.
+    fn ineligible_reason(&self, issue: &Issue) -> Option<String> {
+        let config = &self.effective.config;
+
+        if self.state.running.contains_key(&issue.id) {
+            return None;
+        }
+        if !issue.state_matches(&config.tracker.active_states) {
+            return Some(format!("`{}` is not an active state", issue.state));
+        }
+        if issue.state_matches(&config.tracker.terminal_states) {
+            return Some(format!("`{}` is a terminal state", issue.state));
+        }
+        if !issue.dispatchable {
+            return Some("the tracker reports this issue as not dispatchable".into());
+        }
+        if !issue.blocked_by.is_empty() {
+            let blockers: Vec<&str> = issue
+                .blocked_by
+                .iter()
+                .filter_map(|b| b.identifier.as_deref())
+                .collect();
+            if !blockers.is_empty() {
+                return Some(format!("blocked by {}", blockers.join(", ")));
+            }
+        }
+        if !issue.is_routable(&config.tracker.required_labels) {
+            return Some(format!(
+                "missing required label(s): {}",
+                config.tracker.required_labels.join(", ")
+            ));
+        }
+        if self.is_suspended(issue) {
+            return Some("suspended by the continuation guard".into());
+        }
+        if self.state.retry_attempts.contains_key(&issue.id) {
+            return Some("waiting for a scheduled retry".into());
+        }
+        if self.state.available_slots() == 0 {
+            return Some(format!(
+                "all {} agent slots are busy",
+                self.state.max_concurrent_agents
+            ));
+        }
+        if self.state.running_in_state(&issue.state) >= config.agent.limit_for_state(&issue.state) {
+            return Some(format!(
+                "the per-state limit for `{}` is reached",
+                issue.state
+            ));
+        }
+        if let Some(error) = &self.state.last_validation_error {
+            return Some(format!("dispatch is blocked: {error}"));
+        }
+        None
     }
 
     /// Whether the continuation guard is currently holding this issue back.
@@ -749,6 +1005,203 @@ impl Orchestrator {
             reason = detail,
             "stopping running agent"
         );
+    }
+
+    // --- operator control ------------------------------------------------------------------
+
+    /// Perform one operator control action (extension).
+    ///
+    /// Every action runs here, on the orchestrator task, so it sees and mutates scheduling state
+    /// under the same single authority as the poll loop -- an operator cannot race dispatch.
+    async fn control(
+        &mut self,
+        action: ControlAction,
+        identifier: &str,
+    ) -> Result<ControlOutcome, ControlError> {
+        let wanted = identifier.trim();
+        let issue = self.known_issue(wanted).ok_or(ControlError::UnknownIssue {
+            identifier: wanted.to_string(),
+        })?;
+        let issue_id = issue.id.clone();
+        let issue_identifier = issue.identifier.clone();
+
+        let done = |detail: String, changed: bool| {
+            Ok(ControlOutcome {
+                action: action.as_str(),
+                issue_identifier: issue_identifier.clone(),
+                detail,
+                changed,
+            })
+        };
+
+        match &action {
+            ControlAction::SetState { state_name } => {
+                let target = state_name.trim();
+                if target.is_empty() {
+                    return Err(ControlError::Failed {
+                        message: "`state_name` must not be empty".into(),
+                    });
+                }
+                if issue.state.eq_ignore_ascii_case(target) {
+                    return done(format!("already in `{target}`"), false);
+                }
+
+                self.effective
+                    .adapter
+                    .set_issue_state(&issue, target)
+                    .await
+                    .map_err(map_tracker_error)?;
+
+                // Reflect the move immediately so the console does not show a stale column until
+                // the next poll. Reconciliation still has the last word.
+                if let Some(card) = self.state.board.get_mut(&issue_id) {
+                    card.state = target.to_string();
+                }
+                self.request_tick();
+                done(format!("moved to `{target}`"), true)
+            }
+
+            ControlAction::Stop => {
+                if !self.state.running.contains_key(&issue_id) {
+                    return done("no run in progress".into(), false);
+                }
+                // Reconciliation semantics: stop the agent, keep the workspace. An operator
+                // stopping a run is pausing it, not discarding the work it already did.
+                self.terminate(
+                    &issue_id,
+                    Termination::Reconciliation {
+                        cleanup_workspace: false,
+                    },
+                    "stopped by operator",
+                );
+                done("run stopping".into(), true)
+            }
+
+            ControlAction::Dispatch => {
+                if self.state.running.contains_key(&issue_id) {
+                    return done("already running".into(), false);
+                }
+                // An explicit dispatch overrides the continuation guard: the operator has looked
+                // at the issue and decided it should run.
+                self.suspended.remove(&issue_id);
+                self.continuations.remove(&issue_id);
+                self.state.retry_attempts.remove(&issue_id);
+                self.state.claimed.remove(&issue_id);
+
+                if self.state.available_slots() == 0 {
+                    return Err(ControlError::Failed {
+                        message: format!(
+                            "all {} agent slots are busy",
+                            self.state.max_concurrent_agents
+                        ),
+                    });
+                }
+                self.dispatch(issue, None);
+                done("dispatched".into(), true)
+            }
+
+            ControlAction::RetryNow => {
+                if self.state.retry_attempts.remove(&issue_id).is_none() {
+                    return done("no retry is queued".into(), false);
+                }
+                self.state.claimed.remove(&issue_id);
+                if self.state.available_slots() == 0 {
+                    return Err(ControlError::Failed {
+                        message: format!(
+                            "all {} agent slots are busy",
+                            self.state.max_concurrent_agents
+                        ),
+                    });
+                }
+                self.dispatch(issue, None);
+                done("retry fired".into(), true)
+            }
+
+            ControlAction::Unsuspend => {
+                let cleared = self.suspended.remove(&issue_id).is_some();
+                self.continuations.remove(&issue_id);
+                if cleared {
+                    self.request_tick();
+                }
+                done(
+                    if cleared {
+                        "suspension cleared".into()
+                    } else {
+                        "was not suspended".to_string()
+                    },
+                    cleared,
+                )
+            }
+
+            ControlAction::RemoveWorkspace => {
+                if self.state.running.contains_key(&issue_id) {
+                    return Err(ControlError::Failed {
+                        message: "stop the run before removing its workspace".into(),
+                    });
+                }
+                self.effective
+                    .workspace_manager
+                    .cleanup_for_issue(&issue_identifier)
+                    .await;
+                done("workspace removed".into(), true)
+            }
+
+            ControlAction::RemoveIssue => {
+                if !self.effective.adapter.capabilities().remove_issue {
+                    return Err(ControlError::Unsupported {
+                        message: format!(
+                            "the `{}` adapter cannot remove issues",
+                            self.effective.adapter.kind()
+                        ),
+                    });
+                }
+                // Stop the agent first: removing the record out from under a live run would leave
+                // it working on a ticket that no longer exists.
+                self.terminate(
+                    &issue_id,
+                    Termination::Reconciliation {
+                        cleanup_workspace: true,
+                    },
+                    "issue removed by operator",
+                );
+                self.effective
+                    .adapter
+                    .remove_issue(&issue)
+                    .await
+                    .map_err(map_tracker_error)?;
+
+                self.state.board.remove(&issue_id);
+                self.suspended.remove(&issue_id);
+                self.continuations.remove(&issue_id);
+                self.state.retry_attempts.remove(&issue_id);
+                done("issue removed".into(), true)
+            }
+        }
+    }
+
+    /// Resolve an identifier against everything the orchestrator currently knows about.
+    ///
+    /// The board covers the last poll; running and retrying cover issues that have since left it,
+    /// so a control action still works on an issue that just moved out of scope.
+    fn known_issue(&self, identifier: &str) -> Option<Issue> {
+        let matches = |candidate: &str| candidate.eq_ignore_ascii_case(identifier);
+        self.state
+            .board
+            .values()
+            .find(|issue| matches(&issue.identifier))
+            .or_else(|| {
+                self.state
+                    .running
+                    .values()
+                    .find(|entry| matches(&entry.identifier))
+                    .map(|entry| &entry.issue)
+            })
+            .cloned()
+    }
+
+    /// Ask for a poll cycle as soon as the loop is free.
+    fn request_tick(&self) {
+        let _ = self.tx.send(Msg::Tick);
     }
 
     // --- worker lifecycle ------------------------------------------------------------------
@@ -1164,6 +1617,7 @@ impl Orchestrator {
                 retrying: retrying.len(),
                 suspended: suspended.len(),
             },
+            board: self.board_view(),
             running,
             retrying,
             suspended,
@@ -1178,6 +1632,94 @@ impl Orchestrator {
             validation_error: self.state.last_validation_error.clone(),
             poll_interval_ms: self.state.poll_interval_ms,
             max_concurrent_agents: self.state.max_concurrent_agents,
+        }
+    }
+
+    /// Build the operator board: every issue in scope, plus the columns to place them in.
+    fn board_view(&self) -> BoardView {
+        let config = &self.effective.config.tracker;
+        let active_states = config.active_states.clone();
+        let terminal_states = config.terminal_states.clone();
+
+        let known = |state: &str| {
+            active_states
+                .iter()
+                .chain(terminal_states.iter())
+                .any(|s| s.eq_ignore_ascii_case(state))
+        };
+
+        let mut cards: Vec<BoardCard> = self
+            .state
+            .board
+            .values()
+            .map(|issue| {
+                let running = self.state.running.get(&issue.id);
+                let status = if running.is_some() {
+                    "running"
+                } else if self.state.retry_attempts.contains_key(&issue.id) {
+                    "retrying"
+                } else if self.suspended.contains_key(&issue.id) {
+                    "suspended"
+                } else {
+                    "idle"
+                };
+
+                BoardCard {
+                    issue_id: issue.id.clone(),
+                    issue_identifier: issue.identifier.clone(),
+                    title: issue.title.clone(),
+                    issue_url: issue.url.clone(),
+                    state: issue.state.clone(),
+                    status,
+                    dispatchable: issue.dispatchable,
+                    blocked_by: issue
+                        .blocked_by
+                        .iter()
+                        .filter_map(|blocker| blocker.identifier.clone())
+                        .collect(),
+                    labels: issue.labels.clone(),
+                    priority: issue.priority,
+                    session_id: running.and_then(|entry| entry.session_id.clone()),
+                    turn_count: running.map(|entry| entry.turn_count),
+                    last_message: running.map(|entry| entry.last_codex_message.clone()),
+                    tokens: running.map(|entry| TokensView::from(entry.tokens)),
+                    restart_count: self.dispatch_counts.get(&issue.id).copied().unwrap_or(0),
+                    last_error: self.last_errors.get(&issue.id).cloned(),
+                    ineligible_reason: self.ineligible_reason(issue),
+                }
+            })
+            .collect();
+
+        // Highest priority first, then by identifier, so the board order is stable between polls
+        // rather than following HashMap iteration order.
+        cards.sort_by(|a, b| {
+            a.priority
+                .unwrap_or(i64::MAX)
+                .cmp(&b.priority.unwrap_or(i64::MAX))
+                .then_with(|| a.issue_identifier.cmp(&b.issue_identifier))
+        });
+
+        // Columns for states that are neither active nor terminal -- a `Human Review` handoff, for
+        // example. Configured `server.board_states` come first and always appear, because a column
+        // an operator asked for should still be a drop target when it happens to be empty. States
+        // observed on a card but configured nowhere are appended, so no card is ever dropped.
+        let mut other_states: Vec<String> = self.effective.config.server.board_states.clone();
+        let mut discovered: Vec<String> = Vec::new();
+        for card in &cards {
+            let listed = |list: &[String]| list.iter().any(|s| s.eq_ignore_ascii_case(&card.state));
+            if !known(&card.state) && !listed(&other_states) && !listed(&discovered) {
+                discovered.push(card.state.clone());
+            }
+        }
+        discovered.sort();
+        other_states.extend(discovered);
+
+        BoardView {
+            active_states,
+            terminal_states,
+            other_states,
+            cards,
+            capabilities: self.effective.adapter.capabilities(),
         }
     }
 
@@ -1250,6 +1792,18 @@ impl Orchestrator {
             last_error: self.last_errors.get(&issue_id).cloned(),
             tracked: serde_json::Map::new(),
         })
+    }
+}
+
+/// Map a tracker failure onto the control error the console shows.
+fn map_tracker_error(e: crate::error::TrackerError) -> ControlError {
+    match e {
+        crate::error::TrackerError::UnsupportedOperation { message } => {
+            ControlError::Unsupported { message }
+        }
+        other => ControlError::Failed {
+            message: other.to_string(),
+        },
     }
 }
 

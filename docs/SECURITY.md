@@ -35,6 +35,7 @@ VM isolation you put around the process. Symphony assumes:
 | Provider-native tools execute in the Symphony process with its own credential; the agent receives results, never a token | `src/tracker/` |
 | Externally controlled text is HTML-escaped in the dashboard, and only `http(s)` tracker URLs become links | `http::dashboard` |
 | The HTTP extension binds loopback by default | `http::serve` |
+| Tracker-controlled text reaches the console as JSON and is written with `textContent`, never as markup | `http::dashboard`, `console.js` |
 
 ## Claude Code backend
 
@@ -62,6 +63,29 @@ agent cannot redirect a tool at a different ticket. Details in
 and `CLAUDE_CONFIG_DIR` before launch, so an agent started from inside an interactive Claude Code
 session begins its own session instead of joining that one. Auth variables are deliberately kept.
 See [co-existing with an interactive Claude Code](backends/claude-code.md#co-existing-with-an-interactive-claude-code).
+
+## The operator console
+
+`server.port` enables a **control** surface, not just a dashboard. Anything that can reach the port
+can move issues between states, dispatch agents, stop runs, delete workspaces, remove issues from
+the tracker, and rewrite `WORKFLOW.md`. There is no authentication.
+
+Two consequences worth stating plainly:
+
+- **Dispatching an agent spends money.** A click starts a real coding-agent session against your
+  repository. On a shared or multi-user host, treat the port as privileged.
+- **Editing `WORKFLOW.md` is remote code execution by design.** `hooks.*` are arbitrary shell, and
+  the console can rewrite them. This is the same authority the file already had; the console just
+  makes it reachable over HTTP.
+
+The defaults are chosen for a single-user workstation: loopback only, and a save that does not
+parse is refused rather than replacing a working configuration. If you bind it anywhere else, put
+an authenticating reverse proxy in front of it, and give it the same protection you would give a
+shell on that machine.
+
+The console does not widen what an operator can do to the *orchestrator*: every control action is a
+lever the poll loop already pulls for itself, executed on the orchestrator task under the same
+single authority, so an operator cannot race dispatch or reach a state the scheduler could not.
 
 ## Approval and user-input policy
 

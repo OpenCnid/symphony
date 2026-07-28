@@ -87,6 +87,18 @@ impl ToolResult {
     }
 }
 
+/// Operator write operations an adapter supports.
+///
+/// The console renders controls from this rather than assuming: a tracker that cannot delete
+/// tickets should not show a delete button that always fails.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct TrackerCapabilities {
+    /// The adapter can move an issue to a named state.
+    pub set_state: bool,
+    /// The adapter can remove an issue from the queue entirely.
+    pub remove_issue: bool,
+}
+
 /// Read kernel every tracker adapter must implement (SPEC.md section 11.1).
 #[async_trait]
 pub trait TrackerAdapter: Send + Sync {
@@ -127,6 +139,29 @@ pub trait TrackerAdapter: Send + Sync {
         _context: &ToolContext,
     ) -> ToolResult {
         ToolResult::unsupported(name)
+    }
+
+    /// Write operations this adapter supports on behalf of an operator (OPTIONAL extension).
+    fn capabilities(&self) -> TrackerCapabilities {
+        TrackerCapabilities::default()
+    }
+
+    /// Move `issue` into `state_name` (OPTIONAL extension).
+    ///
+    /// This is the operator-facing twin of the adapter's state tool. It exists as its own method
+    /// because moving an issue is how the console starts and stops work: state drives dispatch, so
+    /// a write here is a control action, not a report.
+    async fn set_issue_state(&self, _issue: &Issue, _state_name: &str) -> Result<(), TrackerError> {
+        Err(TrackerError::UnsupportedOperation {
+            message: format!("`{}` cannot set issue state", self.kind()),
+        })
+    }
+
+    /// Remove `issue` from the tracker entirely (OPTIONAL extension).
+    async fn remove_issue(&self, _issue: &Issue) -> Result<(), TrackerError> {
+        Err(TrackerError::UnsupportedOperation {
+            message: format!("`{}` cannot remove issues", self.kind()),
+        })
     }
 }
 

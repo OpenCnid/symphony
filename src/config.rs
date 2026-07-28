@@ -309,10 +309,16 @@ pub struct ClaudeConfig {
 }
 
 /// HTTP server extension settings (SPEC.md section 13.7).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ServerConfig {
     /// Port from `server.port`. `Some(0)` requests an ephemeral port.
     pub port: Option<u16>,
+    /// Extra state names the console board shows columns for.
+    ///
+    /// Symphony deliberately does not poll handoff states like `Human Review` -- they are where
+    /// work goes to *stop*. The console still wants to see them so an operator can pull a ticket
+    /// back, so these states are fetched for display only and never considered for dispatch.
+    pub board_states: Vec<String>,
 }
 
 /// Typed runtime view of `WorkflowDefinition.config` plus environment resolution.
@@ -731,7 +737,13 @@ fn server_config(cfg: &JsonMap<String, Json>) -> Result<ServerConfig, ConfigErro
             Some(n as u16)
         }
     };
-    Ok(ServerConfig { port })
+    let board_states = string_list(&section, "server.board_states", "board_states")?
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|state| !state.trim().is_empty())
+        .collect();
+
+    Ok(ServerConfig { port, board_states })
 }
 
 // --- typed getters -----------------------------------------------------------------------------
