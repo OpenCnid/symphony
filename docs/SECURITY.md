@@ -30,6 +30,7 @@ VM isolation you put around the process. Symphony assumes:
 | A tree kill is skipped once the child has exited, so a recycled PID cannot be killed by mistake | `shell::kill_tree` |
 | An issue that keeps finishing without changing state is suspended instead of spawning agent processes forever | `Orchestrator::record_continuation` |
 | Provider-native tools for Claude Code execute host-side behind a loopback, token-authenticated bridge scoped to one issue | `agent::bridge` |
+| A surrounding Claude Code session's identity (`CLAUDECODE`, `CLAUDE_CODE_*`) is stripped from the agent, so it cannot present as that session | `agent::claude_code::inherited_session_vars` |
 | Adapter-declared secret environment variables are removed from the agent's process environment | `shell::command` |
 | Provider-native tools execute in the Symphony process with its own credential; the agent receives results, never a token | `src/tracker/` |
 | Externally controlled text is HTML-escaped in the dashboard, and only `http(s)` tracker URLs become links | `http::dashboard` |
@@ -57,8 +58,10 @@ in the Symphony process and only the result travels back. Issue context is serve
 agent cannot redirect a tool at a different ticket. Details in
 [backends/claude-code.md](backends/claude-code.md#provider-native-tracker-tools-the-mcp-bridge).
 
-**Do not run it beside an interactive Claude Code session** — see
-[the co-existence warning](backends/claude-code.md#co-existing-with-an-interactive-claude-code).
+**Session identity is not inherited.** Symphony strips `CLAUDECODE`, `CLAUDE_CODE_*`, `CLAUDE_PID`
+and `CLAUDE_CONFIG_DIR` before launch, so an agent started from inside an interactive Claude Code
+session begins its own session instead of joining that one. Auth variables are deliberately kept.
+See [co-existing with an interactive Claude Code](backends/claude-code.md#co-existing-with-an-interactive-claude-code).
 
 ## Approval and user-input policy
 

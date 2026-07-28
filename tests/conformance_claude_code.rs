@@ -420,6 +420,49 @@ async fn tracker_secrets_are_withheld_and_the_tool_bridge_is_wired() {
 }
 
 #[tokio::test]
+async fn another_sessions_identity_is_not_inherited_by_the_agent() {
+    // Symphony is often started from inside a Claude Code session -- a terminal the app opened, an
+    // agent shell, a hook. That environment names the *surrounding* session, and a child that
+    // inherits it does not start a fresh session, it presents as the same one. Two processes then
+    // drive one session identity, which is how an interactive session gets destabilised.
+    for (key, value) in [
+        ("CLAUDECODE", "1"),
+        ("CLAUDE_CODE_SESSION_ID", "host-session"),
+        ("CLAUDE_CODE_HOST_SESSION_ID", "host-session"),
+        ("CLAUDE_CODE_ENTRYPOINT", "cli"),
+        ("CLAUDE_PID", "4242"),
+    ] {
+        std::env::set_var(key, value);
+    }
+    // Auth is not session identity: stripping it would break a headless agent.
+    std::env::set_var("CLAUDE_CODE_OAUTH_TOKEN", "token-should-survive");
+
+    let h = Harness::new();
+    let session = start_session(h.options(h.config("complete", "")))
+        .await
+        .unwrap();
+    session.stop().await;
+
+    let inherited = h.startup()["inherited_claude_vars"].clone();
+    assert_eq!(
+        inherited,
+        json!(["CLAUDE_CODE_OAUTH_TOKEN"]),
+        "the agent inherited another session's identity"
+    );
+
+    for key in [
+        "CLAUDECODE",
+        "CLAUDE_CODE_SESSION_ID",
+        "CLAUDE_CODE_HOST_SESSION_ID",
+        "CLAUDE_CODE_ENTRYPOINT",
+        "CLAUDE_PID",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+    ] {
+        std::env::remove_var(key);
+    }
+}
+
+#[tokio::test]
 async fn tracker_tools_can_be_disabled() {
     let h = Harness::new();
     let config = h.config("complete", "  expose_tracker_tools: false\n");
