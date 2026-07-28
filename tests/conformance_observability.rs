@@ -32,6 +32,24 @@ impl Api {
             .expect("request succeeds")
     }
 
+    async fn post_json(&self, path: &str, body: Json) -> reqwest::Response {
+        self.client
+            .post(format!("{}{path}", self.base))
+            .json(&body)
+            .send()
+            .await
+            .expect("request succeeds")
+    }
+
+    async fn put_json(&self, path: &str, body: Json) -> reqwest::Response {
+        self.client
+            .put(format!("{}{path}", self.base))
+            .json(&body)
+            .send()
+            .await
+            .expect("request succeeds")
+    }
+
     async fn json(&self, path: &str) -> Json {
         self.get(path).await.json().await.expect("valid JSON")
     }
@@ -184,6 +202,162 @@ async fn a_suspended_issue_is_still_reachable_through_the_issue_endpoint() {
 }
 
 #[tokio::test]
+async fn the_board_shows_every_issue_in_scope_and_why_each_one_is_waiting() {
+    let fixture = Fixture::new();
+    // MT-2 is dispatch-blocked for a reason an operator cannot infer from its state alone.
+    let mut blocked = issue_record("MT-2", "Todo");
+    blocked["labels"] = json!(["unrelated"]);
+    fixture.write_issues(json!([issue_record("MT-1", "In Progress"), blocked]));
+    fixture.write_workflow_spec(&WorkflowSpec {
+        behavior: "stall",
+        required_labels: vec!["ready"],
+        ..Default::default()
+    });
+
+    let (service, api, server) = start(&fixture).await;
+
+    let board = wait_for(SETTLE, "the board to fill", || async {
+        let body = api.json("/api/v1/state").await;
+        (body["board"]["cards"].as_array().map(Vec::len).unwrap_or(0) == 2).then_some(body)
+    })
+    .await;
+
+    let board = &board["board"];
+    assert_eq!(board["active_states"], json!(["Todo", "In Progress"]));
+    assert_eq!(board["capabilities"]["set_state"], json!(true));
+
+    let card = |id: &str| -> Json {
+        board["cards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["issue_identifier"] == json!(id))
+            .cloned()
+            .expect("card is on the board")
+    };
+
+    assert_eq!(card("MT-1")["status"], json!("running"));
+    // An issue that will never dispatch is still shown, with the reason it will not.
+    assert_eq!(card("MT-2")["status"], json!("idle"));
+    assert!(card("MT-2")["ineligible_reason"]
+        .as_str()
+        .unwrap()
+        .contains("required label"));
+
+    server.shutdown();
+    service.stop().await;
+}
+
+#[tokio::test]
+async fn control_endpoints_move_issues_and_stop_runs() {
+    let fixture = Fixture::new();
+    fixture.write_issues(json!([issue_record("MT-1", "In Progress")]));
+    fixture.write_workflow_spec(&WorkflowSpec {
+        behavior: "stall",
+        ..Default::default()
+    });
+
+    let (service, api, server) = start(&fixture).await;
+    wait_for(SETTLE, "a running session", || async {
+        (api.json("/api/v1/state").await["counts"]["running"] == json!(1)).then_some(())
+    })
+    .await;
+
+    // Stopping is not the same as abandoning: the issue stays where it is.
+    let stopped: Json = api
+        .post_json("/api/v1/MT-1/stop", json!({}))
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(stopped["changed"], json!(true));
+    assert_eq!(stopped["action"], json!("stop"));
+
+    // Moving an issue is the control that actually starts and stops work, so it must reach the
+    // tracker rather than only the console's view of it.
+    let moved: Json = api
+        .post_json("/api/v1/MT-1/state", json!({ "state_name": "Done" }))
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(moved["detail"], json!("moved to `Done`"));
+
+    wait_for(SETTLE, "the tracker to reflect the move", || async {
+        let issues: Json =
+            serde_json::from_str(&std::fs::read_to_string(fixture.issues_path()).unwrap()).unwrap();
+        (issues["issues"][0]["state"] == json!("Done")).then_some(())
+    })
+    .await;
+
+    // Unknown issues and unknown actions are distinguishable failures, not one generic 404 body.
+    let missing = api.post_json("/api/v1/NOPE-1/stop", json!({})).await;
+    assert_eq!(missing.status(), 404);
+    assert_eq!(
+        missing.json::<Json>().await.unwrap()["error"]["code"],
+        json!("issue_not_found")
+    );
+
+    let unknown = api.post_json("/api/v1/MT-1/teleport", json!({})).await;
+    assert_eq!(unknown.status(), 404);
+    assert_eq!(
+        unknown.json::<Json>().await.unwrap()["error"]["code"],
+        json!("unknown_action")
+    );
+
+    server.shutdown();
+    service.stop().await;
+}
+
+#[tokio::test]
+async fn the_workflow_editor_refuses_to_save_a_broken_workflow() {
+    let fixture = Fixture::new();
+    fixture.write_issues(json!([]));
+    fixture.write_workflow_spec(&WorkflowSpec::default());
+
+    let (service, api, server) = start(&fixture).await;
+
+    let loaded = api.json("/api/v1/workflow").await;
+    let original = loaded["source"].as_str().unwrap().to_string();
+    assert!(original.starts_with("---"));
+
+    // A broken save must not overwrite a working configuration. The watcher would survive it, but
+    // silently replacing a good workflow from a text box is worse than refusing.
+    let rejected = api
+        .put_json(
+            "/api/v1/workflow",
+            json!({ "source": "---\nbad: [unclosed\n---\nbody" }),
+        )
+        .await;
+    assert_eq!(rejected.status(), 422);
+    assert_eq!(
+        std::fs::read_to_string(fixture.workflow_path()).unwrap(),
+        original,
+        "a rejected save still modified the file"
+    );
+
+    // A valid edit is written and picked up. `max_turns` is asserted through the snapshot below,
+    // so the edit has to be a setting the API actually reports back.
+    let edited = original.replace("max_concurrent_agents: 4", "max_concurrent_agents: 7");
+    assert_ne!(
+        edited, original,
+        "fixture no longer contains the edited key"
+    );
+    let saved = api
+        .put_json("/api/v1/workflow", json!({ "source": edited }))
+        .await;
+    assert_eq!(saved.status(), 200);
+
+    wait_for(SETTLE, "the edited configuration to be applied", || async {
+        (api.json("/api/v1/state").await["max_concurrent_agents"] == json!(7)).then_some(())
+    })
+    .await;
+
+    server.shutdown();
+    service.stop().await;
+}
+
+#[tokio::test]
 async fn refresh_endpoint_queues_a_cycle() {
     let fixture = Fixture::new();
     fixture.write_issues(json!([]));
@@ -246,14 +420,20 @@ async fn dashboard_renders_a_self_contained_page() {
 
     let html = response.text().await.unwrap();
     assert!(html.starts_with("<!DOCTYPE html>"));
+    // The board is rendered client-side, so the issue arrives in the embedded snapshot.
     assert!(html.contains("MT-1"));
-    assert!(html.contains("Running sessions"));
-    // Self-contained: no external hosts are referenced.
+    assert!(html.contains("window.__SYMPHONY__"));
+    assert!(html.contains("id=\"board\""));
+    // Control affordances, not just reporting.
+    assert!(html.contains("id=\"palette\""));
+    assert!(html.contains("id=\"editor\""));
+    // Self-contained: no external hosts are referenced, and nothing is fetched at load.
     assert!(
         !html.contains("https://cdn"),
-        "dashboard pulls in an external asset"
+        "console pulls in an external asset"
     );
     assert!(!html.contains("<link rel=\"stylesheet\""));
+    assert!(!html.contains("src=\"http"));
 
     server.shutdown();
     service.stop().await;

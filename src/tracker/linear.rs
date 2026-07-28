@@ -14,6 +14,7 @@ use crate::error::TrackerError;
 use crate::model::{BlockerRef, Issue};
 use crate::tracker::{
     normalize, provider_string_opt, RawIssue, ToolContext, ToolResult, ToolSpec, TrackerAdapter,
+    TrackerCapabilities,
 };
 use crate::util::json_path;
 
@@ -599,53 +600,77 @@ impl TrackerAdapter for LinearAdapter {
                 let Some(state_name) = arguments.get("state_name").and_then(|v| v.as_str()) else {
                     return ToolResult::err("`state_name` is required and must be a string");
                 };
-                let Some(team_id) = context
-                    .issue
-                    .native_ref
-                    .as_ref()
-                    .and_then(|r| r.get("team_id"))
-                    .and_then(|v| v.as_str())
-                else {
-                    return ToolResult::err(
-                        "the issue has no known Linear team, so its workflow states cannot be resolved",
-                    );
-                };
-
-                let state_id = match self.resolve_state_id(team_id, state_name).await {
-                    Ok(Some(id)) => id,
-                    Ok(None) => {
-                        return ToolResult::err(format!(
-                            "no workflow state named `{state_name}` exists on this team"
-                        ))
-                    }
-                    Err(e) => return ToolResult::err(e.to_string()),
-                };
-
-                let result = self
-                    .graphql(
-                        "mutation SymphonyMove($issueId: String!, $stateId: String!) { issueUpdate(id: $issueId, input: { stateId: $stateId }) { success issue { id state { name } } } }",
-                        json!({ "issueId": issue_id, "stateId": state_id }),
-                    )
-                    .await;
-                match result {
-                    Ok(data) => {
-                        let ok = json_path(&data, &["issueUpdate", "success"])
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false);
-                        if ok {
-                            ToolResult::ok_with(
-                                format!("{} moved to `{state_name}`", context.issue.identifier),
-                                data,
-                            )
-                        } else {
-                            ToolResult::err("Linear reported the state change was not applied")
-                        }
-                    }
+                // Same path an operator's board drag takes, so the two can never diverge.
+                match self.set_issue_state(&context.issue, state_name).await {
+                    Ok(()) => ToolResult::ok(format!(
+                        "{} moved to `{state_name}`",
+                        context.issue.identifier
+                    )),
                     Err(e) => ToolResult::err(e.to_string()),
                 }
             }
 
             other => ToolResult::unsupported(other),
+        }
+    }
+
+    fn capabilities(&self) -> TrackerCapabilities {
+        TrackerCapabilities {
+            set_state: true,
+            // Linear tickets are shared, durable records. Deleting one from an unattended console
+            // is not a recoverable mistake, so the adapter does not offer it -- move the issue to
+            // `Canceled` instead.
+            remove_issue: false,
+        }
+    }
+
+    async fn set_issue_state(&self, issue: &Issue, state_name: &str) -> Result<(), TrackerError> {
+        let state_name = state_name.trim();
+        if state_name.is_empty() {
+            return Err(TrackerError::InvalidTrackerConfig {
+                message: "`state_name` must not be empty".into(),
+            });
+        }
+        let issue_id = issue
+            .native_ref
+            .as_ref()
+            .and_then(|r| r.get("issue_id"))
+            .and_then(|v| v.as_str())
+            .unwrap_or(issue.id.as_str());
+        let team_id = issue
+            .native_ref
+            .as_ref()
+            .and_then(|r| r.get("team_id"))
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| TrackerError::TrackerResponse {
+                message:
+                    "the issue has no known Linear team, so its workflow states cannot be resolved"
+                        .into(),
+            })?;
+
+        let state_id = self
+            .resolve_state_id(team_id, state_name)
+            .await?
+            .ok_or_else(|| TrackerError::TrackerResponse {
+                message: format!("no workflow state named `{state_name}` exists on this team"),
+            })?;
+
+        let data = self
+            .graphql(
+                "mutation SymphonyMove($issueId: String!, $stateId: String!) { issueUpdate(id: $issueId, input: { stateId: $stateId }) { success issue { id state { name } } } }",
+                json!({ "issueId": issue_id, "stateId": state_id }),
+            )
+            .await?;
+
+        if json_path(&data, &["issueUpdate", "success"])
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            Ok(())
+        } else {
+            Err(TrackerError::TrackerResponse {
+                message: "Linear reported the state change was not applied".into(),
+            })
         }
     }
 }

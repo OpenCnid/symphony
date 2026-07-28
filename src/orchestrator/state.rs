@@ -214,6 +214,11 @@ pub struct OrchestratorState {
     pub codex_rate_limits: Option<Json>,
     /// Most recent operator-visible validation error, when dispatch is blocked.
     pub last_validation_error: Option<String>,
+    /// Every issue the last poll returned, keyed by opaque dispatch ID.
+    ///
+    /// Retained purely so the console can render a board. Scheduling never reads it: dispatch
+    /// decisions always use the issue snapshot from the current tick.
+    pub board: HashMap<String, Issue>,
 }
 
 impl OrchestratorState {
@@ -331,6 +336,65 @@ pub struct SuspendedView {
     pub state: String,
 }
 
+/// One card on the operator board.
+///
+/// Covers every issue the last poll returned, not just the ones Symphony is acting on, so the
+/// console can show work waiting in `Todo` and work already finished — the states an operator drags
+/// between. `status` is Symphony's view of the issue, which is independent of its tracker state: an
+/// issue can sit in an active state and still be `idle` because concurrency is saturated.
+#[derive(Debug, Clone, Serialize)]
+pub struct BoardCard {
+    /// Opaque dispatch identity.
+    pub issue_id: String,
+    /// Human-readable ticket key.
+    pub issue_identifier: String,
+    /// Issue title.
+    pub title: String,
+    /// Tracker-provided issue URL, when available.
+    pub issue_url: Option<String>,
+    /// Provider-native state name, in its original spelling.
+    pub state: String,
+    /// `running`, `retrying`, `suspended` or `idle`.
+    pub status: &'static str,
+    /// Whether the tracker reports this issue as dispatchable.
+    pub dispatchable: bool,
+    /// Blocker identifiers, when the tracker reports any.
+    pub blocked_by: Vec<String>,
+    /// Normalized labels.
+    pub labels: Vec<String>,
+    /// Lower is higher priority.
+    pub priority: Option<i64>,
+    /// Live session identity, when running.
+    pub session_id: Option<String>,
+    /// Turns started in the current worker lifetime.
+    pub turn_count: Option<u32>,
+    /// Humanized summary of the most recent agent event.
+    pub last_message: Option<String>,
+    /// Tokens attributed to the live session.
+    pub tokens: Option<TokensView>,
+    /// How many times this issue has been dispatched since startup.
+    pub restart_count: u32,
+    /// Most recent error recorded for this issue.
+    pub last_error: Option<String>,
+    /// Why this issue is not being dispatched, when it is not.
+    pub ineligible_reason: Option<String>,
+}
+
+/// Board layout and the cards on it.
+#[derive(Debug, Clone, Serialize)]
+pub struct BoardView {
+    /// Configured active state names, in workflow order. Dropping a card here starts work.
+    pub active_states: Vec<String>,
+    /// Configured terminal state names. Dropping a card here stops work.
+    pub terminal_states: Vec<String>,
+    /// States observed on issues that are in neither configured list (handoff states).
+    pub other_states: Vec<String>,
+    /// Every issue the last poll returned.
+    pub cards: Vec<BoardCard>,
+    /// Write operations the configured adapter supports.
+    pub capabilities: crate::tracker::TrackerCapabilities,
+}
+
 /// Counts summarizing the runtime.
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct CountsView {
@@ -371,6 +435,8 @@ pub struct Snapshot {
     pub retrying: Vec<RetryingView>,
     /// Issues the continuation guard is holding back until their tracker state changes.
     pub suspended: Vec<SuspendedView>,
+    /// Every issue in scope, with the board layout to place them on.
+    pub board: BoardView,
     /// Aggregate token and runtime totals.
     pub codex_totals: TotalsView,
     /// Latest rate-limit payload, when one has been seen.

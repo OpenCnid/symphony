@@ -46,6 +46,8 @@ unaffected. The `claude_code` backend is an extension behind `agent.kind`; both 
 | HTTP server: `--port` over `server.port`, loopback default, §13.7 endpoints and error semantics | `http::serve`, `http::dashboard` | `conformance_observability::*`, `conformance_cli::the_cli_uses_the_default_workflow_and_serves_the_requested_port` |
 | Provider-native agent tools executed host-side without passing secrets to the child | `tracker::linear`, `tracker::file`, `agent::codex::execute_tool_call` | `conformance_app_server::advertised_tools_*`, `tracker_secrets_are_not_inherited_by_the_child`, `conformance_tracker::provider_native_tools_*`, `tracker::file::tests::*` |
 | Claude Code backend with an MCP bridge for provider-native tools | `agent::claude_code`, `agent::bridge` | `conformance_claude_code.rs`, `conformance_mcp_bridge.rs` |
+| Operator console: board over tracker state, run-lifecycle controls, in-place workflow editing | `http::dashboard`, `http::control`, `Orchestrator::control` | `conformance_observability::the_board_shows_*`, `control_endpoints_*`, `the_workflow_editor_*` |
+| Adapter write API (`set_issue_state`, `remove_issue`) backing both agent tools and operator actions | `tracker::TrackerAdapter`, `tracker::file`, `tracker::linear` | `tracker::file::tests::operator_writes_and_the_agent_tool_share_one_path` |
 | Continuation guard bounding SPEC.md section 7.1's unbounded re-dispatch loop | `Orchestrator::record_continuation` | `conformance_orchestrator::a_never_moving_issue_is_suspended_instead_of_looping_forever` |
 
 Not shipped: persisted retry queue across restarts, configurable observability settings in front
@@ -97,13 +99,13 @@ A skipped run is a skipped run — do not record it as a pass.
 
 | Suite | Tests |
 | --- | --- |
-| Unit (`cargo test --lib`) | 102 |
+| Unit (`cargo test --lib`) | 103 |
 | `conformance_app_server` | 16 |
 | `conformance_claude_code` | 16 |
 | `conformance_mcp_bridge` | 9 |
 | `conformance_orchestrator` | 15 |
 | `conformance_tracker` | 11 |
-| `conformance_observability` | 9 |
+| `conformance_observability` | 12 |
 | `conformance_workflow_config` | 8 |
 | `conformance_cli` | 6 |
-| **Total** | **192** |
+| **Total** | **196** |

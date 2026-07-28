@@ -193,6 +193,16 @@ pub enum TrackerError {
         /// Suggested wait before retrying, when the provider supplies one.
         retry_after_ms: Option<u64>,
     },
+
+    /// The adapter does not implement an OPTIONAL write operation.
+    ///
+    /// Distinct from a failure: nothing went wrong, the capability simply does not exist. The
+    /// console uses `TrackerCapabilities` to avoid offering these in the first place.
+    #[error("unsupported_tracker_operation: {message}")]
+    UnsupportedOperation {
+        /// Human-readable detail.
+        message: String,
+    },
 }
 
 impl TrackerError {
@@ -207,6 +217,7 @@ impl TrackerError {
             Self::TrackerResponse { .. } => "tracker_response",
             Self::TrackerPagination { .. } => "tracker_pagination",
             Self::TrackerRateLimited { .. } => "tracker_rate_limited",
+            Self::UnsupportedOperation { .. } => "unsupported_tracker_operation",
         }
     }
 

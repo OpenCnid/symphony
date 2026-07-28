@@ -16,7 +16,7 @@ use crate::error::TrackerError;
 use crate::model::{normalize_state, BlockerRef, Issue};
 use crate::tracker::{
     normalize, provider_string_required, RawIssue, ToolContext, ToolResult, ToolSpec,
-    TrackerAdapter,
+    TrackerAdapter, TrackerCapabilities,
 };
 
 /// `tracker.kind` value this adapter answers to.
@@ -82,6 +82,35 @@ impl FileAdapter {
         issue_id: &str,
         edit: impl FnOnce(&mut JsonMap<String, Json>) -> Result<(), String>,
     ) -> Result<(), String> {
+        self.edit_document(|records| {
+            let record = records
+                .iter_mut()
+                .filter_map(Json::as_object_mut)
+                .find(|record| record_id(record) == Some(issue_id))
+                .ok_or_else(|| format!("issue `{issue_id}` is not in this document"))?;
+            edit(record)
+        })
+    }
+
+    /// Delete the record with `issue_id` from the document.
+    fn remove_record(&self, issue_id: &str) -> Result<(), String> {
+        self.edit_document(|records| {
+            let before = records.len();
+            records.retain(|record| {
+                record.as_object().and_then(record_id_owned).as_deref() != Some(issue_id)
+            });
+            if records.len() == before {
+                return Err(format!("issue `{issue_id}` is not in this document"));
+            }
+            Ok(())
+        })
+    }
+
+    /// Read the document, hand the record list to `edit`, and write it back atomically.
+    fn edit_document(
+        &self,
+        edit: impl FnOnce(&mut Vec<Json>) -> Result<(), String>,
+    ) -> Result<(), String> {
         let contents = std::fs::read_to_string(&self.path)
             .map_err(|e| format!("could not read {}: {e}", self.path.display()))?;
         let mut document: Json = serde_json::from_str(&contents)
@@ -96,13 +125,7 @@ impl FileAdapter {
             },
             _ => return Err("document must be an array or an object with `issues`".into()),
         };
-
-        let record = records
-            .iter_mut()
-            .filter_map(Json::as_object_mut)
-            .find(|record| record.get("id").and_then(Json::as_str).map(str::trim) == Some(issue_id))
-            .ok_or_else(|| format!("issue `{issue_id}` is not in {}", self.path.display()))?;
-        edit(record)?;
+        edit(records)?;
 
         let serialized = serde_json::to_string_pretty(&document)
             .map_err(|e| format!("could not serialize the updated document: {e}"))?;
@@ -328,20 +351,41 @@ impl TrackerAdapter for FileAdapter {
                 let Some(state) = arguments.get("state_name").and_then(|v| v.as_str()) else {
                     return ToolResult::err("`state_name` is required and must be a string");
                 };
-                if state.trim().is_empty() {
-                    return ToolResult::err("`state_name` must not be empty");
-                }
-                match self.mutate_record(&id, |record| {
-                    record.insert("state".into(), Json::String(state.trim().to_string()));
-                    Ok(())
-                }) {
+                // Same path an operator's board drag takes, so the two can never diverge.
+                match self.set_issue_state(&context.issue, state).await {
                     Ok(()) => ToolResult::ok(format!("state set to `{}`", state.trim())),
-                    Err(e) => ToolResult::err(e),
+                    Err(e) => ToolResult::err(e.to_string()),
                 }
             }
 
             other => ToolResult::unsupported(other),
         }
+    }
+
+    fn capabilities(&self) -> TrackerCapabilities {
+        TrackerCapabilities {
+            set_state: true,
+            remove_issue: true,
+        }
+    }
+
+    async fn set_issue_state(&self, issue: &Issue, state_name: &str) -> Result<(), TrackerError> {
+        let state = state_name.trim();
+        if state.is_empty() {
+            return Err(TrackerError::InvalidTrackerConfig {
+                message: "`state_name` must not be empty".into(),
+            });
+        }
+        self.mutate_record(&issue.id, |record| {
+            record.insert("state".into(), Json::String(state.to_string()));
+            Ok(())
+        })
+        .map_err(|message| TrackerError::TrackerRequest { message })
+    }
+
+    async fn remove_issue(&self, issue: &Issue) -> Result<(), TrackerError> {
+        self.remove_record(&issue.id)
+            .map_err(|message| TrackerError::TrackerRequest { message })
     }
 }
 
@@ -383,6 +427,16 @@ struct FileIssueRecord {
 
 fn default_dispatchable() -> Option<bool> {
     Some(true)
+}
+
+/// Trimmed `id` of a raw record, borrowed.
+fn record_id(record: &JsonMap<String, Json>) -> Option<&str> {
+    record.get("id").and_then(Json::as_str).map(str::trim)
+}
+
+/// Trimmed `id` of a raw record, owned -- for use where a borrow would outlive the closure.
+fn record_id_owned(record: &JsonMap<String, Json>) -> Option<String> {
+    record_id(record).map(str::to_string)
 }
 
 impl FileIssueRecord {
@@ -565,6 +619,66 @@ mod tests {
             .await;
         assert!(!missing.success);
         assert_eq!(std::fs::read_to_string(&adapter.path).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn operator_writes_and_the_agent_tool_share_one_path() {
+        // The console and the agent must not be able to disagree about what "move this issue"
+        // means, so the tool delegates to the same method the HTTP control endpoint calls.
+        let (_dir, adapter) = write_doc(DOC);
+        assert_eq!(
+            adapter.capabilities(),
+            TrackerCapabilities {
+                set_state: true,
+                remove_issue: true
+            }
+        );
+
+        adapter
+            .set_issue_state(&context("1", "MT-1").issue, "Human Review")
+            .await
+            .unwrap();
+        assert_eq!(state_of(&adapter, "1"), "Human Review");
+
+        // A blank target is rejected identically through either entry point.
+        let direct = adapter
+            .set_issue_state(&context("1", "MT-1").issue, "   ")
+            .await;
+        assert!(direct.is_err());
+        let viaduct = adapter
+            .execute_agent_tool(
+                "file_update_issue_state",
+                &json!({ "state_name": "   " }),
+                &context("1", "MT-1"),
+            )
+            .await;
+        assert!(!viaduct.success);
+        assert_eq!(state_of(&adapter, "1"), "Human Review");
+    }
+
+    #[tokio::test]
+    async fn removing_an_issue_deletes_only_that_record() {
+        let (_dir, adapter) = write_doc(DOC);
+        adapter
+            .remove_issue(&context("2", "MT-2").issue)
+            .await
+            .unwrap();
+
+        let document: Json =
+            serde_json::from_str(&std::fs::read_to_string(&adapter.path).unwrap()).unwrap();
+        let ids: Vec<&str> = document["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|record| record["id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["1", "3", "4"]);
+
+        // Removing something that is already gone is an error, not a silent success.
+        assert!(adapter
+            .remove_issue(&context("2", "MT-2").issue)
+            .await
+            .is_err());
     }
 
     #[tokio::test]

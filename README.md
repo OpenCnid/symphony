@@ -119,7 +119,8 @@ Linear. The full field reference is [SPEC.md §5.3][spec]; the summary:
 | `codex.stall_timeout_ms` | `300000` | Orchestrator-side; `0` disables |
 | `codex.auto_approve` | `false` | **Extension.** See [docs/SECURITY.md](docs/SECURITY.md) |
 | `claude.*` | — | **Extension.** Claude Code backend settings — see [docs/backends/claude-code.md](docs/backends/claude-code.md) |
-| `server.port` | none | **Extension.** Enables the dashboard and JSON API |
+| `server.port` | none | **Extension.** Enables the console and JSON API |
+| `server.board_states` | `[]` | **Extension.** Extra console columns for states Symphony does not poll, such as `Human Review` |
 
 Hook failures are fatal for `after_create` (aborts workspace creation) and `before_run` (aborts the
 attempt); `after_run` and `before_remove` failures are logged and ignored.
@@ -173,13 +174,41 @@ With `--port` or `server.port` set, Symphony also serves:
 
 | Route | Returns |
 | --- | --- |
-| `GET /` | Operator dashboard (self-contained HTML, light and dark) |
-| `GET /api/v1/state` | Running sessions, retry queue, suspended issues, token/runtime/cost totals, latest rate limits |
+| `GET /` | Operator console (self-contained HTML, light and dark) |
+| `GET /api/v1/state` | The board, running sessions, retry queue, suspended issues, token/runtime/cost totals, rate limits |
 | `GET /api/v1/<issue_identifier>` | Per-issue debug detail; `404` with an error envelope if unknown |
 | `POST /api/v1/refresh` | Queues an immediate poll + reconciliation cycle (`202`) |
+| `GET`/`PUT /api/v1/workflow` | Read or replace `WORKFLOW.md`. A save that does not parse is refused |
+| `POST /api/v1/<id>/state` | Move the issue to `{"state_name": "..."}` |
+| `POST /api/v1/<id>/stop` | Stop the live run, keep the workspace |
+| `POST /api/v1/<id>/dispatch` | Dispatch now, without waiting for the next poll |
+| `POST /api/v1/<id>/retry` | Fire a queued retry immediately |
+| `POST /api/v1/<id>/unsuspend` | Clear a continuation-guard suspension |
+| `POST /api/v1/<id>/workspace/remove` | Delete the issue's workspace directory |
+| `POST /api/v1/<id>/remove` | Remove the issue from the tracker, where the adapter supports it |
 
-Read-only except `/refresh`. Binds loopback by default. Errors use
-`{"error":{"code":"...","message":"..."}}`.
+Binds loopback by default and has **no authentication**: anything that can reach the port can
+dispatch agents and edit the workflow. Errors use `{"error":{"code":"...","message":"..."}}`.
+
+## The console
+
+Symphony's control surface is a kanban board over tracker state, because state *is* the control:
+the orchestrator dispatches anything in `active_states` and reconciliation stops a run the moment an
+issue leaves them. Dragging a card from `Todo` to `In Progress` starts an agent; dragging it to
+`Done` stops one.
+
+Per-card controls cover the run lifecycle — stop, dispatch now, retry now, clear a suspension,
+remove the workspace, remove the issue. Idle cards say *why* they are idle (`missing required
+label(s): ready`, `blocked by MT-9`, `all 4 agent slots are busy`) rather than leaving you to infer
+it. `WORKFLOW.md` is editable in place, and a save that does not parse is refused instead of
+replacing a working configuration.
+
+It is keyboard-first: <kbd>Ctrl</kbd>+<kbd>K</kbd> opens a command palette over every issue and
+action, <kbd>j</kbd>/<kbd>k</kbd> move the selection, <kbd>1</kbd>…<kbd>9</kbd> move an issue to
+column N, and <kbd>?</kbd> lists the rest.
+
+Columns come from `tracker.active_states` and `terminal_states`. Handoff states are not polled, so
+add them to `server.board_states` to get a column you can drag work back out of.
 
 ## Development
 
