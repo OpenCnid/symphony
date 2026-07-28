@@ -58,6 +58,12 @@ fn main() {
             // Recorded so tests can prove tracker secrets are not inherited by the child.
             "linear_api_key_present": std::env::var("LINEAR_API_KEY").is_ok(),
             "bridge_url_present": std::env::var("SYMPHONY_BRIDGE_URL").is_ok(),
+            // A real `claude` inheriting these would present as the surrounding session instead of
+            // starting its own, so tests assert the child's view of them directly.
+            "inherited_claude_vars": std::env::vars()
+                .map(|(k, _)| k)
+                .filter(|k| k == "CLAUDECODE" || k.starts_with("CLAUDE_CODE_") || k == "CLAUDE_PID")
+                .collect::<Vec<_>>(),
         }),
     );
 

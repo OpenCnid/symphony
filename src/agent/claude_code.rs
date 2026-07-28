@@ -183,6 +183,9 @@ impl ClaudeCodeSession {
         for name in options.adapter.secret_environment_names() {
             command.env_remove(name);
         }
+        for name in inherited_session_vars() {
+            command.env_remove(name);
+        }
         for (key, value) in &claude.env {
             command.env(key, value);
         }
@@ -599,6 +602,49 @@ fn build_mcp_configs(operator: &[Json], bridge: Option<&ToolBridge>) -> Vec<Stri
         }
     }
     out
+}
+
+/// Environment variables that describe *another* Claude Code session, which the agent must not
+/// inherit.
+///
+/// When Symphony is started from inside a Claude Code session -- a terminal the app opened, an
+/// agent shell, a hook -- its environment carries that session's identity: `CLAUDECODE=1` marks the
+/// process as running under Claude Code, and `CLAUDE_CODE_SESSION_ID` / `CLAUDE_CODE_HOST_SESSION_ID`
+/// name the session itself. A child that inherits them does not start a fresh session; it presents
+/// as the *same* one, and two processes then drive a single session identity concurrently. That is
+/// the mechanism behind an interactive session destabilising when Symphony runs beside it.
+///
+/// Auth is deliberately left alone. `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN` and the
+/// `ANTHROPIC_*` endpoint settings are how an operator authenticates a headless agent, so they pass
+/// through; only session identity and nesting markers are removed. Anything stripped here can be
+/// put back deliberately with `claude.env`, which is applied afterwards.
+fn inherited_session_vars() -> Vec<String> {
+    /// Names that never carry auth and always describe the surrounding session or its config.
+    const EXACT: &[&str] = &[
+        "CLAUDECODE",
+        "CLAUDE_PID",
+        "CLAUDE_EFFORT",
+        "CLAUDE_AGENT_SDK_VERSION",
+        "CLAUDE_CONFIG_DIR",
+    ];
+    /// `CLAUDE_CODE_*` is the session and runtime namespace, minus the credentials it also holds.
+    const KEEP: &[&str] = &[
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "CLAUDE_CODE_USE_BEDROCK",
+        "CLAUDE_CODE_USE_VERTEX",
+    ];
+
+    let mut names: Vec<String> = EXACT.iter().map(|s| s.to_string()).collect();
+    // Match by prefix rather than a fixed list: the set of `CLAUDE_CODE_*` runtime variables grows
+    // with the CLI, and inheriting an unrecognised one is exactly the failure this prevents.
+    names.extend(
+        std::env::vars_os()
+            .filter_map(|(key, _)| key.into_string().ok())
+            .filter(|key| key.starts_with("CLAUDE_CODE_") && !KEEP.contains(&key.as_str())),
+    );
+    names.sort();
+    names.dedup();
+    names
 }
 
 /// Locate `symphony-mcp-tracker`, which ships next to the `symphony` binary.
