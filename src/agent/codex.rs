@@ -1,4 +1,4 @@
-//! Codex app-server client (SPEC.md section 10).
+//! Codex app-server backend (SPEC.md section 10).
 //!
 //! The app-server is launched through the POSIX launcher shell inside the per-issue workspace and
 //! speaks JSON-RPC over newline-delimited stdio. The targeted Codex app-server protocol is the
@@ -6,9 +6,8 @@
 //! selection, session lifecycle, continuation handling, approval policy and observability
 //! extraction.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Stdio;
-use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{json, Value as Json};
@@ -17,47 +16,18 @@ use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::time::timeout;
 
 use crate::agent::events::{AgentEvent, AgentEventKind};
-use crate::config::CodexConfig;
+use crate::agent::{AgentSession, SessionOptions, TurnOutcome};
 use crate::error::AgentError;
 use crate::model::{session_id, Issue};
-use crate::tracker::{ToolContext, ToolResult, ToolSpec, TrackerAdapter};
+use crate::tracker::{ToolContext, ToolResult, ToolSpec};
 use crate::util::{single_line, truncate_for_log, Cancel};
 use crate::{shell, workspace};
 
 /// RECOMMENDED buffering ceiling for one protocol line (SPEC.md section 10.1).
 const MAX_LINE_BYTES: usize = 10 * 1024 * 1024;
 
-/// Callback used to forward runtime events to the orchestrator.
-pub type EventSink = Arc<dyn Fn(AgentEvent) + Send + Sync>;
-
-/// Everything the client needs to launch and drive one session.
-pub struct SessionOptions {
-    /// Effective `codex` configuration for this session.
-    pub codex: CodexConfig,
-    /// Absolute per-issue workspace path; also the agent's `cwd`.
-    pub workspace_path: PathBuf,
-    /// Workspace root, used to re-check the containment invariant before launch.
-    pub workspace_root: PathBuf,
-    /// Adapter bound to this session for provider-native tool execution.
-    ///
-    /// Bound once at startup: a workflow reload must never make an in-flight session advertise one
-    /// provider and execute another (SPEC.md section 10.5).
-    pub adapter: Arc<dyn TrackerAdapter>,
-    /// Where runtime events are delivered.
-    pub on_event: EventSink,
-}
-
-/// Result of one streamed turn.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TurnOutcome {
-    /// The turn identity assigned by the app-server.
-    pub turn_id: String,
-    /// `<thread_id>-<turn_id>`.
-    pub session_id: String,
-}
-
 /// A live app-server subprocess with an established thread.
-pub struct AppServerSession {
+pub struct CodexSession {
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
@@ -70,9 +40,9 @@ pub struct AppServerSession {
     tool_specs: Vec<ToolSpec>,
 }
 
-impl std::fmt::Debug for AppServerSession {
+impl std::fmt::Debug for CodexSession {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AppServerSession")
+        f.debug_struct("CodexSession")
             .field("pid", &self.pid)
             .field("thread_id", &self.thread_id)
             .field("turn_count", &self.turn_count)
@@ -81,7 +51,7 @@ impl std::fmt::Debug for AppServerSession {
     }
 }
 
-impl AppServerSession {
+impl CodexSession {
     /// Launch the app-server and create a thread rooted at the workspace.
     ///
     /// Enforces both safety invariants from SPEC.md section 9.5 before any process is spawned.
@@ -110,7 +80,7 @@ impl AppServerSession {
         let secret_env = options.adapter.secret_environment_names();
         let mut command = shell::command(
             &launcher,
-            &options.codex.command,
+            &options.config.codex.command,
             &workspace_path,
             &secret_env,
         );
@@ -135,7 +105,7 @@ impl AppServerSession {
         let mut child = command.spawn().map_err(|e| AgentError::CodexNotFound {
             message: format!(
                 "could not launch `{}` via {}: {e}",
-                options.codex.command,
+                options.config.codex.command,
                 launcher.describe()
             ),
         })?;
@@ -230,8 +200,8 @@ impl AppServerSession {
         let thread_id = self.take_request_id();
         let mut params = json!({
             "cwd": self.options.workspace_path.to_string_lossy(),
-            "approvalPolicy": self.options.codex.approval_policy,
-            "sandbox": self.options.codex.thread_sandbox,
+            "approvalPolicy": self.options.config.codex.approval_policy,
+            "sandbox": self.options.config.codex.thread_sandbox,
         });
         if !self.tool_specs.is_empty() {
             params["dynamicTools"] = serde_json::to_value(&self.tool_specs).unwrap_or(Json::Null);
@@ -253,26 +223,11 @@ impl AppServerSession {
         })
     }
 
-    /// Opaque thread identity reused by every continuation turn in this session.
-    pub fn thread_id(&self) -> &str {
-        &self.thread_id
-    }
-
-    /// Number of turns started within this worker lifetime.
-    pub fn turn_count(&self) -> u32 {
-        self.turn_count
-    }
-
-    /// OS process ID of the app-server subprocess, when known.
-    pub fn pid(&self) -> Option<&str> {
-        self.pid.as_deref()
-    }
-
     /// Start a turn and stream it to completion.
     ///
     /// The first turn carries the rendered issue prompt; continuation turns send only continuation
     /// guidance on the same live thread (SPEC.md sections 7.1 and 10.2).
-    pub async fn run_turn(
+    async fn start_turn(
         &mut self,
         prompt: &str,
         issue: &Issue,
@@ -284,9 +239,9 @@ impl AppServerSession {
             "cwd": self.options.workspace_path.to_string_lossy(),
             "input": [{ "type": "text", "text": prompt }],
             "title": format!("{}: {}", issue.identifier, issue.title),
-            "approvalPolicy": self.options.codex.approval_policy,
+            "approvalPolicy": self.options.config.codex.approval_policy,
         });
-        if let Some(policy) = &self.options.codex.turn_sandbox_policy {
+        if let Some(policy) = &self.options.config.codex.turn_sandbox_policy {
             params["sandboxPolicy"] = policy.clone();
         }
 
@@ -332,7 +287,7 @@ impl AppServerSession {
 
     /// Consume app-server messages until the active turn terminates.
     async fn stream_turn(&mut self, issue: &Issue, cancel: &mut Cancel) -> Result<(), AgentError> {
-        let turn_timeout = Duration::from_millis(self.options.codex.turn_timeout_ms);
+        let turn_timeout = Duration::from_millis(self.options.config.codex.turn_timeout_ms);
 
         loop {
             // Each app-server output resets the silence window, so the timeout wraps one read.
@@ -433,7 +388,7 @@ impl AppServerSession {
         message: &Json,
         decision: &str,
     ) -> Result<Option<AgentError>, AgentError> {
-        if !self.options.codex.auto_approve {
+        if !self.options.config.codex.auto_approve {
             // A run must never stall waiting for an operator (SPEC.md section 10.5), so an
             // approval request fails the turn loudly instead.
             self.emit_payload(AgentEventKind::ApprovalRequired, message);
@@ -461,6 +416,7 @@ impl AppServerSession {
     ) -> Result<Option<AgentError>, AgentError> {
         let answers = self
             .options
+            .config
             .codex
             .auto_approve
             .then(|| approval_answers(message))
@@ -546,13 +502,13 @@ impl AppServerSession {
 
     /// Wait for the response to `request_id`, forwarding anything else as an event.
     async fn await_response(&mut self, request_id: i64) -> Result<Json, AgentError> {
-        let read_timeout = Duration::from_millis(self.options.codex.read_timeout_ms);
+        let read_timeout = Duration::from_millis(self.options.config.codex.read_timeout_ms);
         loop {
             let message = self.read_message(read_timeout).await.map_err(|e| match e {
                 AgentError::TurnTimeout { .. } => AgentError::ResponseTimeout {
                     message: format!(
                         "no response to request {request_id} within {}ms",
-                        self.options.codex.read_timeout_ms
+                        self.options.config.codex.read_timeout_ms
                     ),
                 },
                 other => other,
@@ -661,7 +617,7 @@ impl AppServerSession {
     }
 
     /// Terminate the subprocess and everything it spawned. Safe to call more than once.
-    pub async fn stop(mut self) {
+    async fn terminate(&mut self) {
         let _ = self.stdin.shutdown().await;
         shell::kill_tree(&mut self.child).await;
     }
@@ -683,6 +639,34 @@ impl AppServerSession {
             self.latest_session_id.clone(),
             Some(payload),
         ));
+    }
+}
+
+#[async_trait::async_trait]
+impl AgentSession for CodexSession {
+    fn thread_id(&self) -> &str {
+        &self.thread_id
+    }
+
+    fn turn_count(&self) -> u32 {
+        self.turn_count
+    }
+
+    fn pid(&self) -> Option<String> {
+        self.pid.clone()
+    }
+
+    async fn run_turn(
+        &mut self,
+        prompt: &str,
+        issue: &Issue,
+        cancel: &mut Cancel,
+    ) -> Result<TurnOutcome, AgentError> {
+        self.start_turn(prompt, issue, cancel).await
+    }
+
+    async fn stop(mut self: Box<Self>) {
+        self.terminate().await;
     }
 }
 

@@ -42,6 +42,8 @@ reqwest = { version = "0.12", default-features = false, features = [
     "rustls-tls",
     "charset",
     "http2",
+    # The MCP bridge server is a plain stdio process with no async runtime of its own.
+    "blocking",
 ] }
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
@@ -54,6 +56,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 async-trait = "0.1"
 futures = "0.3"
 thiserror = "1"
+uuid = { version = "1", features = ["v4"] }
+rand = "0.8"
 
 [dev-dependencies]
 tempfile = "3"

@@ -442,3 +442,53 @@ async fn reconciliation_with_nothing_running_is_a_no_op() {
     assert!(snapshot.validation_error.is_none());
     service.stop().await;
 }
+
+#[tokio::test]
+async fn a_never_moving_issue_is_suspended_instead_of_looping_forever() {
+    // SPEC.md section 7.1 re-dispatches after every clean worker exit. When the workflow never
+    // moves the ticket out of an active state that loop is unbounded, and each pass spawns a fresh
+    // agent process -- observed in practice as a process storm. The guard bounds it.
+    let fixture = Fixture::new();
+    fixture.write_issues(json!([issue_record("MT-1", "In Progress")]));
+    fixture.write_workflow_spec(&WorkflowSpec {
+        behavior: "complete",
+        poll_interval_ms: 100,
+        max_continuations_per_issue: 3,
+        ..Default::default()
+    });
+
+    let service = fixture.start_service();
+
+    // The guard reports itself, so operators can see why an issue stopped moving.
+    let suspended = wait_for(SETTLE, "the continuation guard to trip", || async {
+        service.snapshot().await.suspended.into_iter().next()
+    })
+    .await;
+    assert_eq!(suspended.issue_identifier, "MT-1");
+    assert_eq!(suspended.state, "in progress");
+
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let snapshot = service.snapshot().await;
+    assert_eq!(
+        snapshot.counts.running, 0,
+        "dispatch resumed while suspended"
+    );
+    assert_eq!(snapshot.counts.retrying, 0);
+
+    // Dispatch counts are bounded by the cap rather than growing without limit.
+    let turns = fixture.prompts().len();
+    assert!(
+        turns <= 6,
+        "issue was dispatched {turns} times despite a cap of 3"
+    );
+
+    // Moving the ticket clears the trip, so an operator (or the agent) can resume work.
+    fixture.write_issues(json!([issue_record("MT-1", "Todo")]));
+    wait_for(SETTLE, "work to resume after the state changes", || async {
+        let snapshot = service.snapshot().await;
+        (snapshot.counts.running > 0 || snapshot.counts.retrying > 0).then_some(())
+    })
+    .await;
+
+    service.stop().await;
+}

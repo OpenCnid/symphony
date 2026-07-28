@@ -8,13 +8,14 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use serde_json::{json, Value as Json};
 
-use symphony::agent::app_server::{AppServerSession, SessionOptions};
 use symphony::agent::events::{AgentEvent, AgentEventKind};
-use symphony::config::{CodexConfig, DEFAULT_TURN_TIMEOUT_MS};
+use symphony::agent::{start_session, SessionOptions};
+use symphony::config::ServiceConfig;
 use symphony::error::TrackerError;
 use symphony::model::{normalize_labels, Issue};
 use symphony::tracker::{ToolContext, ToolResult, ToolSpec, TrackerAdapter};
 use symphony::util::never_cancelled;
+use symphony::workflow;
 
 use common::{mock_command, Fixture};
 
@@ -84,17 +85,30 @@ fn issue() -> Issue {
     }
 }
 
-fn codex_config(command: String, auto_approve: bool) -> CodexConfig {
-    CodexConfig {
-        command,
-        approval_policy: json!("on-request"),
-        thread_sandbox: json!("workspace-write"),
-        turn_sandbox_policy: None,
-        turn_timeout_ms: DEFAULT_TURN_TIMEOUT_MS,
-        read_timeout_ms: 10_000,
-        stall_timeout_ms: 0,
-        auto_approve,
-    }
+/// Build a `ServiceConfig` selecting the Codex backend with the given launch command.
+///
+/// Overrides arrive as extra `codex:` front-matter lines so each test can bound a timeout without
+/// mutating a shared struct.
+fn codex_service_config(
+    workspace_root: &std::path::Path,
+    command: &str,
+    auto_approve: bool,
+    extra_codex: &str,
+) -> Arc<ServiceConfig> {
+    let front = format!(
+        "workspace:\n  root: {root}\n\
+         codex:\n  \
+           command: {cmd}\n  \
+           auto_approve: {auto}\n  \
+           stall_timeout_ms: 0\n\
+         {extra}",
+        root = common::yaml_quote(&workspace_root.display().to_string()),
+        cmd = common::yaml_quote(command),
+        auto = auto_approve,
+        extra = extra_codex,
+    );
+    let definition = workflow::parse(&format!("---\n{front}\n---\nbody\n")).unwrap();
+    Arc::new(ServiceConfig::from_workflow(&definition).unwrap())
 }
 
 struct Harness {
@@ -131,12 +145,23 @@ impl Harness {
         auto_approve: bool,
         adapter: Arc<dyn TrackerAdapter>,
     ) -> SessionOptions {
+        self.options_with(command, auto_approve, "", adapter)
+    }
+
+    fn options_with(
+        &self,
+        command: String,
+        auto_approve: bool,
+        extra_codex: &str,
+        adapter: Arc<dyn TrackerAdapter>,
+    ) -> SessionOptions {
         let events = Arc::clone(&self.events);
         SessionOptions {
-            codex: codex_config(command, auto_approve),
+            config: codex_service_config(&self.workspace_root, &command, auto_approve, extra_codex),
             workspace_path: self.workspace_path.clone(),
             workspace_root: self.workspace_root.clone(),
             adapter,
+            issue: issue(),
             on_event: Arc::new(move |event| events.lock().unwrap().push(event)),
         }
     }
@@ -161,10 +186,9 @@ fn plain_adapter() -> Arc<dyn TrackerAdapter> {
 #[tokio::test]
 async fn launches_in_the_workspace_and_completes_a_turn() {
     let h = Harness::new();
-    let mut session =
-        AppServerSession::start(h.options(h.command("complete", &[]), false, plain_adapter()))
-            .await
-            .expect("session start");
+    let mut session = start_session(h.options(h.command("complete", &[]), false, plain_adapter()))
+        .await
+        .expect("session start");
 
     let outcome = session
         .run_turn("do the work", &issue(), &mut never_cancelled())
@@ -200,10 +224,9 @@ async fn launches_in_the_workspace_and_completes_a_turn() {
 #[tokio::test]
 async fn extracts_absolute_usage_and_rate_limits_without_double_counting() {
     let h = Harness::new();
-    let mut session =
-        AppServerSession::start(h.options(h.command("complete", &[]), false, plain_adapter()))
-            .await
-            .unwrap();
+    let mut session = start_session(h.options(h.command("complete", &[]), false, plain_adapter()))
+        .await
+        .unwrap();
     session
         .run_turn("first", &issue(), &mut never_cancelled())
         .await
@@ -229,7 +252,7 @@ async fn turn_failure_and_cancellation_map_to_distinct_categories() {
     for (behavior, expected) in [("fail", "turn_failed"), ("cancel", "turn_cancelled")] {
         let h = Harness::new();
         let mut session =
-            AppServerSession::start(h.options(h.command(behavior, &[]), false, plain_adapter()))
+            start_session(h.options(h.command(behavior, &[]), false, plain_adapter()))
                 .await
                 .unwrap();
         let err = session
@@ -245,7 +268,7 @@ async fn turn_failure_and_cancellation_map_to_distinct_categories() {
 async fn user_input_requests_fail_the_turn_instead_of_stalling() {
     let h = Harness::new();
     let mut session =
-        AppServerSession::start(h.options(h.command("input_required", &[]), true, plain_adapter()))
+        start_session(h.options(h.command("input_required", &[]), true, plain_adapter()))
             .await
             .unwrap();
     let err = session
@@ -261,13 +284,10 @@ async fn user_input_requests_fail_the_turn_instead_of_stalling() {
 async fn approvals_are_refused_by_default_and_granted_when_enabled() {
     // Default posture: an approval request fails the run loudly.
     let strict = Harness::new();
-    let mut session = AppServerSession::start(strict.options(
-        strict.command("approval", &[]),
-        false,
-        plain_adapter(),
-    ))
-    .await
-    .unwrap();
+    let mut session =
+        start_session(strict.options(strict.command("approval", &[]), false, plain_adapter()))
+            .await
+            .unwrap();
     let err = session
         .run_turn("go", &issue(), &mut never_cancelled())
         .await
@@ -280,13 +300,10 @@ async fn approvals_are_refused_by_default_and_granted_when_enabled() {
 
     // Opted-in high-trust posture: the approval is granted for the session and the turn finishes.
     let trusting = Harness::new();
-    let mut session = AppServerSession::start(trusting.options(
-        trusting.command("approval", &[]),
-        true,
-        plain_adapter(),
-    ))
-    .await
-    .unwrap();
+    let mut session =
+        start_session(trusting.options(trusting.command("approval", &[]), true, plain_adapter()))
+            .await
+            .unwrap();
     session
         .run_turn("go", &issue(), &mut never_cancelled())
         .await
@@ -327,7 +344,7 @@ async fn advertised_tools_execute_host_side_with_adapter_context() {
         "MOCK_CODEX_TOOL_ARGS='{\"body\":\"hi\"}'",
     );
 
-    let mut session = AppServerSession::start(h.options(command, false, adapter))
+    let mut session = start_session(h.options(command, false, adapter))
         .await
         .unwrap();
     session
@@ -347,7 +364,7 @@ async fn advertised_tools_execute_host_side_with_adapter_context() {
 async fn unsupported_tool_names_fail_without_stalling_the_session() {
     let h = Harness::new();
     let command = h.command("tool_call", &[("MOCK_CODEX_TOOL", "not_a_real_tool")]);
-    let mut session = AppServerSession::start(h.options(command, false, plain_adapter()))
+    let mut session = start_session(h.options(command, false, plain_adapter()))
         .await
         .unwrap();
     // The turn still completes: an unsupported call is answered with a structured failure.
@@ -376,10 +393,9 @@ async fn unsupported_tool_names_fail_without_stalling_the_session() {
 async fn tracker_secrets_are_not_inherited_by_the_child() {
     std::env::set_var("LINEAR_API_KEY", "lin_api_should_not_leak");
     let h = Harness::new();
-    let session =
-        AppServerSession::start(h.options(h.command("complete", &[]), false, plain_adapter()))
-            .await
-            .unwrap();
+    let session = start_session(h.options(h.command("complete", &[]), false, plain_adapter()))
+        .await
+        .unwrap();
     session.stop().await;
     std::env::remove_var("LINEAR_API_KEY");
 
@@ -395,10 +411,9 @@ async fn tracker_secrets_are_not_inherited_by_the_child() {
 #[tokio::test]
 async fn non_protocol_stdout_is_reported_without_killing_the_session() {
     let h = Harness::new();
-    let mut session =
-        AppServerSession::start(h.options(h.command("garbage", &[]), false, plain_adapter()))
-            .await
-            .unwrap();
+    let mut session = start_session(h.options(h.command("garbage", &[]), false, plain_adapter()))
+        .await
+        .unwrap();
     session
         .run_turn("go", &issue(), &mut never_cancelled())
         .await
@@ -410,10 +425,9 @@ async fn non_protocol_stdout_is_reported_without_killing_the_session() {
 #[tokio::test]
 async fn subprocess_exit_maps_to_port_exit() {
     let h = Harness::new();
-    let mut session =
-        AppServerSession::start(h.options(h.command("exit", &[]), false, plain_adapter()))
-            .await
-            .expect("thread starts before the mock exits");
+    let mut session = start_session(h.options(h.command("exit", &[]), false, plain_adapter()))
+        .await
+        .expect("thread starts before the mock exits");
     let err = session
         .run_turn("go", &issue(), &mut never_cancelled())
         .await
@@ -425,10 +439,12 @@ async fn subprocess_exit_maps_to_port_exit() {
 #[tokio::test]
 async fn startup_errors_map_to_response_error() {
     let h = Harness::new();
-    let err =
-        AppServerSession::start(h.options(h.command("startup_fail", &[]), false, plain_adapter()))
-            .await
-            .expect_err("initialize was rejected");
+    let err = match start_session(h.options(h.command("startup_fail", &[]), false, plain_adapter()))
+        .await
+    {
+        Err(e) => e,
+        Ok(_) => panic!("initialize was rejected"),
+    };
     assert_eq!(err.category(), "response_error");
     assert!(h.event_kinds().contains(&AgentEventKind::StartupFailed));
 }
@@ -436,24 +452,34 @@ async fn startup_errors_map_to_response_error() {
 #[tokio::test]
 async fn read_timeout_is_enforced_during_startup() {
     let h = Harness::new();
-    let mut options = h.options(h.command("complete", &[]), false, plain_adapter());
     // `sleep` never speaks the protocol, so `initialize` can never be answered.
-    options.codex.command = "sleep 30".into();
-    options.codex.read_timeout_ms = 300;
+    let options = h.options_with(
+        "sleep 30".into(),
+        false,
+        "  read_timeout_ms: 300
+",
+        plain_adapter(),
+    );
 
-    let err = AppServerSession::start(options)
-        .await
-        .expect_err("startup times out");
+    let err = match start_session(options).await {
+        Err(e) => e,
+        Ok(_) => panic!("startup times out"),
+    };
     assert_eq!(err.category(), "response_timeout");
 }
 
 #[tokio::test]
 async fn turn_timeout_is_enforced_while_streaming() {
     let h = Harness::new();
-    let mut options = h.options(h.command("stall", &[]), false, plain_adapter());
-    options.codex.turn_timeout_ms = 500;
+    let options = h.options_with(
+        h.command("stall", &[]),
+        false,
+        "  turn_timeout_ms: 500
+",
+        plain_adapter(),
+    );
 
-    let mut session = AppServerSession::start(options).await.unwrap();
+    let mut session = start_session(options).await.unwrap();
     let err = session
         .run_turn("go", &issue(), &mut never_cancelled())
         .await
@@ -465,10 +491,9 @@ async fn turn_timeout_is_enforced_while_streaming() {
 #[tokio::test]
 async fn cancellation_stops_a_streaming_turn() {
     let h = Harness::new();
-    let mut session =
-        AppServerSession::start(h.options(h.command("stall", &[]), false, plain_adapter()))
-            .await
-            .unwrap();
+    let mut session = start_session(h.options(h.command("stall", &[]), false, plain_adapter()))
+        .await
+        .unwrap();
 
     let (handle, mut cancel) = symphony::util::cancel_pair();
     tokio::spawn(async move {
@@ -491,22 +516,28 @@ async fn workspace_outside_the_root_is_refused_before_launch() {
     options.workspace_path = h.fixture.path("elsewhere");
     std::fs::create_dir_all(&options.workspace_path).unwrap();
 
-    let err = AppServerSession::start(options)
-        .await
-        .expect_err("out-of-root workspace is rejected");
+    let err = match start_session(options).await {
+        Err(e) => e,
+        Ok(_) => panic!("out-of-root workspace is rejected"),
+    };
     assert_eq!(err.category(), "invalid_workspace_cwd");
 }
 
 #[tokio::test]
 async fn a_missing_launch_command_maps_to_codex_not_found() {
     let h = Harness::new();
-    let mut options = h.options(h.command("complete", &[]), false, plain_adapter());
-    options.codex.command = "definitely-not-a-real-command-9f3a".into();
-    options.codex.read_timeout_ms = 2_000;
+    let options = h.options_with(
+        "definitely-not-a-real-command-9f3a".into(),
+        false,
+        "  read_timeout_ms: 2000
+",
+        plain_adapter(),
+    );
 
-    let err = AppServerSession::start(options)
-        .await
-        .expect_err("launch fails");
+    let err = match start_session(options).await {
+        Err(e) => e,
+        Ok(_) => panic!("launch fails"),
+    };
     // The launcher shell starts, then the command is not found, so the handshake sees EOF.
     assert!(
         matches!(err.category(), "codex_not_found" | "port_exit"),

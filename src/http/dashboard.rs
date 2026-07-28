@@ -225,14 +225,17 @@ mod tests {
             counts: CountsView {
                 running: 0,
                 retrying: 0,
+                suspended: 0,
             },
             running: vec![],
             retrying: vec![],
+            suspended: vec![],
             codex_totals: TotalsView {
                 input_tokens: 0,
                 output_tokens: 0,
                 total_tokens: 0,
                 seconds_running: 0.0,
+                cost_usd: None,
             },
             rate_limits: None,
             validation_error: None,

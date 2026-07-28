@@ -13,9 +13,19 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value as Json};
 
-/// Path to the protocol simulator built alongside the test binary.
+/// Path to the Codex protocol simulator built alongside the test binary.
 pub fn mock_codex_path() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_symphony-mock-codex"))
+}
+
+/// Path to the Claude Code protocol simulator built alongside the test binary.
+pub fn mock_claude_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_symphony-mock-claude"))
+}
+
+/// Path to the MCP tracker bridge server built alongside the test binary.
+pub fn mcp_tracker_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_symphony-mcp-tracker"))
 }
 
 /// Path to the `symphony` binary built alongside the test binary.
@@ -137,7 +147,8 @@ impl Fixture {
              agent:\n  \
                max_concurrent_agents: {max_concurrent}\n  \
                max_turns: {max_turns}\n  \
-               max_retry_backoff_ms: {max_backoff}\n\
+               max_retry_backoff_ms: {max_backoff}\n  \
+               max_continuations_per_issue: {max_continuations}\n\
              codex:\n  \
                command: {command}\n  \
                stall_timeout_ms: {stall}\n  \
@@ -151,6 +162,7 @@ impl Fixture {
             max_concurrent = spec.max_concurrent_agents,
             max_turns = spec.max_turns,
             max_backoff = spec.max_retry_backoff_ms,
+            max_continuations = spec.max_continuations_per_issue,
             command = yaml_quote(&command),
             stall = spec.stall_timeout_ms,
             turn_timeout = spec.turn_timeout_ms,
@@ -169,6 +181,27 @@ impl Fixture {
             handle: handle.clone(),
             task: tokio::spawn(orchestrator.run()),
         }
+    }
+
+    /// Read any JSON-lines file as parsed values, tolerating a missing file.
+    pub fn read_jsonl(&self, path: &Path) -> Vec<Json> {
+        let Ok(contents) = std::fs::read_to_string(path) else {
+            return Vec::new();
+        };
+        contents
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect()
+    }
+
+    /// Prompts recorded in a simulator transcript, in turn order.
+    pub fn prompts_from(&self, path: &Path) -> Vec<String> {
+        self.read_jsonl(path)
+            .iter()
+            .filter(|e| e.get("kind").and_then(|k| k.as_str()) == Some("turn"))
+            .filter_map(|e| e.get("prompt").and_then(|p| p.as_str()).map(str::to_owned))
+            .collect()
     }
 
     /// Read the app-server transcript as parsed JSON lines.
@@ -205,6 +238,8 @@ pub struct WorkflowSpec<'a> {
     pub max_turns: u32,
     /// `agent.max_retry_backoff_ms`.
     pub max_retry_backoff_ms: u64,
+    /// `agent.max_continuations_per_issue`. `0` keeps strict SPEC.md section 7.1 behavior.
+    pub max_continuations_per_issue: u32,
     /// `codex.stall_timeout_ms`; `0` disables stall detection.
     pub stall_timeout_ms: u64,
     /// `codex.turn_timeout_ms`.
@@ -227,6 +262,9 @@ impl Default for WorkflowSpec<'_> {
             max_concurrent_agents: 4,
             max_turns: 1,
             max_retry_backoff_ms: 300_000,
+            // Unlimited by default so orchestration tests observe strict spec behavior; the guard
+            // has its own test.
+            max_continuations_per_issue: 0,
             stall_timeout_ms: 0,
             turn_timeout_ms: 3_600_000,
             required_labels: vec![],

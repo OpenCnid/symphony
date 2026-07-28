@@ -68,6 +68,8 @@ pub struct RunningEntry {
     pub tokens: TokenCounts,
     /// Last absolute totals reported, used to derive deltas without double-counting.
     pub last_reported: TokenCounts,
+    /// Latest cumulative session spend reported by the backend.
+    pub cost_usd: f64,
     /// Coding-agent turns started within this worker lifetime.
     pub turn_count: u32,
     /// Retry/continuation counter this run was dispatched with.
@@ -111,6 +113,10 @@ impl RunningEntry {
         }
         if event.session_id.is_some() {
             self.session_id = event.session_id.clone();
+        }
+        if let Some(cost) = event.cost_usd {
+            // Backends report cumulative session cost, so this is a replace, not an add.
+            self.cost_usd = cost;
         }
 
         self.recent_events.push_back(RecentEvent {
@@ -183,6 +189,8 @@ pub struct AggregateTotals {
     pub tokens: TokenCounts,
     /// Runtime seconds from sessions that have already ended.
     pub ended_seconds: f64,
+    /// Cumulative USD spend, when the backend reports it (Claude Code does; Codex does not).
+    pub cost_usd: f64,
 }
 
 /// Single authoritative in-memory state owned by the orchestrator (SPEC.md section 4.1.8).
@@ -222,6 +230,16 @@ impl OrchestratorState {
             .values()
             .filter(|entry| entry.issue.normalized_state() == wanted)
             .count()
+    }
+
+    /// Cumulative spend across ended and active sessions, when the backend reports it.
+    ///
+    /// Returns `None` for backends that do not report cost (the Codex app-server does not), so the
+    /// field is simply absent from the API rather than reported as a misleading zero.
+    pub fn total_cost_usd(&self) -> Option<f64> {
+        let active: f64 = self.running.values().map(|entry| entry.cost_usd).sum();
+        let total = self.codex_totals.cost_usd + active;
+        (total > 0.0).then_some(total)
     }
 
     /// Aggregate runtime seconds, including sessions that are still active.
@@ -302,6 +320,17 @@ pub struct RetryingView {
     pub error: Option<String>,
 }
 
+/// One issue held back by the continuation guard.
+#[derive(Debug, Clone, Serialize)]
+pub struct SuspendedView {
+    /// Opaque dispatch identity.
+    pub issue_id: String,
+    /// Human-readable ticket key.
+    pub issue_identifier: String,
+    /// Provider-native state the issue was stuck in when the guard tripped.
+    pub state: String,
+}
+
 /// Counts summarizing the runtime.
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct CountsView {
@@ -309,6 +338,8 @@ pub struct CountsView {
     pub running: usize,
     /// Queued retries.
     pub retrying: usize,
+    /// Issues suspended by the continuation guard.
+    pub suspended: usize,
 }
 
 /// Aggregate totals as rendered in the JSON API.
@@ -322,6 +353,9 @@ pub struct TotalsView {
     pub total_tokens: u64,
     /// Aggregate runtime seconds, including active sessions.
     pub seconds_running: f64,
+    /// Cumulative USD spend reported by the backend, when available.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
 }
 
 /// Synchronous runtime snapshot (SPEC.md section 13.3).
@@ -335,6 +369,8 @@ pub struct Snapshot {
     pub running: Vec<RunningView>,
     /// Retry queue rows.
     pub retrying: Vec<RetryingView>,
+    /// Issues the continuation guard is holding back until their tracker state changes.
+    pub suspended: Vec<SuspendedView>,
     /// Aggregate token and runtime totals.
     pub codex_totals: TotalsView,
     /// Latest rate-limit payload, when one has been seen.

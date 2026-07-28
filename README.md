@@ -7,8 +7,12 @@ Symphony turns project work into isolated, autonomous implementation runs, so te
 instead of supervising coding agents.
 
 This is a **Rust implementation of the [Symphony Service Specification][spec]**. Symphony polls an
-issue tracker, creates a per-issue workspace, and runs a Codex coding-agent session inside it —
-then keeps watching the tracker so a ticket moving to `Done` stops the run and cleans up after it.
+issue tracker, creates a per-issue workspace, and runs a coding-agent session inside it — then keeps
+watching the tracker so a ticket moving to `Done` stops the run and cleans up after it.
+
+Two agent backends ship: the **Codex app-server** (default, what the spec targets) and
+**[Claude Code](docs/backends/claude-code.md)** in headless mode. Everything above the execution
+layer is identical either way.
 
 > [!WARNING]
 > Symphony runs a coding agent unattended against your repository. Read [docs/SECURITY.md](docs/SECURITY.md)
@@ -64,8 +68,9 @@ this; without it, hooks fall back to `cmd /C`.
 cargo build --release
 ```
 
-For real runs you also need the [Codex CLI](https://developers.openai.com/codex/) with
-`codex app-server` available.
+For real runs you also need an agent CLI on `PATH`: the
+[Codex CLI](https://developers.openai.com/codex/) with `codex app-server` available (default), or
+the [Claude Code CLI](https://code.claude.com) for `agent.kind: claude_code`.
 
 ## Usage
 
@@ -99,10 +104,12 @@ Linear. The full field reference is [SPEC.md §5.3][spec]; the summary:
 | `workspace.root` | `<temp>/symphony_workspaces` | `~` and `$VAR` expand; relative paths resolve against `WORKFLOW.md` |
 | `hooks.after_create` / `before_run` / `after_run` / `before_remove` | none | Shell scripts run with the workspace as `cwd` |
 | `hooks.timeout_ms` | `60000` | |
+| `agent.kind` | `codex` | **Extension.** `codex` or `claude_code` |
 | `agent.max_concurrent_agents` | `10` | |
 | `agent.max_turns` | `20` | Turns inside one worker session |
 | `agent.max_retry_backoff_ms` | `300000` | Caps `10s · 2^(attempt-1)` |
 | `agent.max_concurrent_agents_by_state` | `{}` | Per-state overrides |
+| `agent.max_continuations_per_issue` | `25` | **Extension.** Suspends an issue that keeps finishing without leaving its state. `0` disables |
 | `codex.command` | `codex app-server` | Run via the POSIX shell in the workspace |
 | `codex.approval_policy` | `on-request` | Passed through to Codex |
 | `codex.thread_sandbox` | `workspace-write` | Passed through to Codex |
@@ -111,6 +118,7 @@ Linear. The full field reference is [SPEC.md §5.3][spec]; the summary:
 | `codex.read_timeout_ms` | `5000` | Request/response timeout |
 | `codex.stall_timeout_ms` | `300000` | Orchestrator-side; `0` disables |
 | `codex.auto_approve` | `false` | **Extension.** See [docs/SECURITY.md](docs/SECURITY.md) |
+| `claude.*` | — | **Extension.** Claude Code backend settings — see [docs/backends/claude-code.md](docs/backends/claude-code.md) |
 | `server.port` | none | **Extension.** Enables the dashboard and JSON API |
 
 Hook failures are fatal for `after_create` (aborts workspace creation) and `before_run` (aborts the
@@ -126,6 +134,23 @@ first run, an integer on retries and continuations).
 Only the first turn of a session gets this prompt. Continuation turns run on the same live thread
 and receive short continuation guidance instead, so the task is never restated into a context that
 already contains it.
+
+## Agent backends
+
+| Kind | Reference | Notes |
+| --- | --- | --- |
+| `codex` (default) | SPEC.md §10 | Codex app-server over JSON-RPC/stdio. What core conformance targets |
+| `claude_code` | [docs/backends/claude-code.md](docs/backends/claude-code.md) | Claude Code CLI in headless mode. Ships an MCP bridge so tracker tools work without giving the agent your credential |
+
+> [!WARNING]
+> Do not run the `claude_code` backend on a workstation where you are also using Claude Code
+> interactively — it has been observed to crash the interactive session. See
+> [co-existing with an interactive Claude Code](docs/backends/claude-code.md#co-existing-with-an-interactive-claude-code).
+
+**A workflow prompt must move the ticket.** Symphony re-dispatches after every clean worker exit
+(SPEC.md §7.1); an issue that never leaves an active state would otherwise loop forever, spawning an
+agent process each pass. `agent.max_continuations_per_issue` bounds that and reports the issue as
+`suspended`.
 
 ## Tracker adapters
 
@@ -149,7 +174,7 @@ With `--port` or `server.port` set, Symphony also serves:
 | Route | Returns |
 | --- | --- |
 | `GET /` | Operator dashboard (self-contained HTML, light and dark) |
-| `GET /api/v1/state` | Running sessions, retry queue, token and runtime totals, latest rate limits |
+| `GET /api/v1/state` | Running sessions, retry queue, suspended issues, token/runtime/cost totals, latest rate limits |
 | `GET /api/v1/<issue_identifier>` | Per-issue debug detail; `404` with an error envelope if unknown |
 | `POST /api/v1/refresh` | Queues an immediate poll + reconciliation cycle (`202`) |
 
@@ -166,16 +191,23 @@ make demo
 
 The suite is organized around [SPEC.md §17][spec]'s validation matrix — see
 [docs/CONFORMANCE.md](docs/CONFORMANCE.md) for the requirement-by-requirement mapping. Tests drive
-the real orchestrator, transport and HTTP surface; only the Codex process is simulated.
+the real orchestrator, transport, MCP bridge and HTTP surface; only the agent process is simulated,
+by `symphony-mock-codex` and `symphony-mock-claude`.
 
 ## Implementation-defined behavior
 
 The spec leaves several decisions to implementations. This one chose:
 
-- **Trust posture.** Approvals are refused by default; `codex.auto_approve` opts into granting them.
-  User-input requests always fail the run rather than stalling it. See [docs/SECURITY.md](docs/SECURITY.md).
+- **Trust posture.** For Codex, approvals are refused by default; `codex.auto_approve` opts into
+  granting them, and user-input requests always fail the run rather than stalling it. For Claude
+  Code, `claude.permission_mode` defaults to `bypassPermissions` — the agent is granted what it
+  needs to finish unattended, which makes real isolation around the process mandatory. See
+  [docs/SECURITY.md](docs/SECURITY.md).
 - **Launcher shell.** `bash -lc`, falling back to `sh -lc`, then `cmd /C` on Windows hosts with no
-  POSIX shell. Killing a session kills the whole process tree, since Windows has no `exec`.
+  POSIX shell. Windows' WSL `bash.exe` shims are skipped — they are POSIX shells, but they run
+  inside a Linux VM rather than on the host holding the workspace — so a Windows host resolves Git
+  Bash, from `PATH` or its usual install location. Killing a session kills the whole process tree,
+  since Windows has no `exec`.
 - **Workspace keys.** Characters outside `[A-Za-z0-9._-]` become `_`; if that changes the identifier
   (or it exceeds 96 characters), an 80-bit base32 digest of the original is appended, so distinct
   identifiers cannot collide.
