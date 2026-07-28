@@ -10,11 +10,14 @@ use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use serde::Deserialize;
-use serde_json::{Map as JsonMap, Value as Json};
+use serde_json::{json, Map as JsonMap, Value as Json};
 
 use crate::error::TrackerError;
 use crate::model::{normalize_state, BlockerRef, Issue};
-use crate::tracker::{normalize, provider_string_required, RawIssue, TrackerAdapter};
+use crate::tracker::{
+    normalize, provider_string_required, RawIssue, ToolContext, ToolResult, ToolSpec,
+    TrackerAdapter,
+};
 
 /// `tracker.kind` value this adapter answers to.
 pub const KIND: &str = "file";
@@ -65,6 +68,51 @@ impl FileAdapter {
     /// Adapter constructed directly from a path, used by tests and tooling.
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self { path: path.into() }
+    }
+
+    /// Apply `edit` to the record with `issue_id` and write the document back.
+    ///
+    /// The document is re-read, edited as raw JSON and rewritten, so fields this adapter does not
+    /// model -- an operator's own bookkeeping -- survive a tool call untouched. The write goes to a
+    /// sibling temporary file first and is then renamed, so a crash mid-write cannot leave the work
+    /// queue truncated. Errors are returned as strings because the caller turns them into a tool
+    /// result the agent reads, not into a run failure.
+    fn mutate_record(
+        &self,
+        issue_id: &str,
+        edit: impl FnOnce(&mut JsonMap<String, Json>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let contents = std::fs::read_to_string(&self.path)
+            .map_err(|e| format!("could not read {}: {e}", self.path.display()))?;
+        let mut document: Json = serde_json::from_str(&contents)
+            .map_err(|e| format!("{} is not valid JSON: {e}", self.path.display()))?;
+
+        // Both accepted shapes are supported: a bare array, or `{ "issues": [...] }`.
+        let records = match &mut document {
+            Json::Array(items) => items,
+            Json::Object(map) => match map.get_mut("issues").and_then(Json::as_array_mut) {
+                Some(items) => items,
+                None => return Err("document has no `issues` array".into()),
+            },
+            _ => return Err("document must be an array or an object with `issues`".into()),
+        };
+
+        let record = records
+            .iter_mut()
+            .filter_map(Json::as_object_mut)
+            .find(|record| record.get("id").and_then(Json::as_str).map(str::trim) == Some(issue_id))
+            .ok_or_else(|| format!("issue `{issue_id}` is not in {}", self.path.display()))?;
+        edit(record)?;
+
+        let serialized = serde_json::to_string_pretty(&document)
+            .map_err(|e| format!("could not serialize the updated document: {e}"))?;
+        let temp = self.path.with_extension("symphony-tmp");
+        std::fs::write(&temp, serialized.as_bytes())
+            .map_err(|e| format!("could not write {}: {e}", temp.display()))?;
+        std::fs::rename(&temp, &self.path).map_err(|e| {
+            let _ = std::fs::remove_file(&temp);
+            format!("could not replace {}: {e}", self.path.display())
+        })
     }
 
     /// Read and parse the backing document.
@@ -179,6 +227,122 @@ impl TrackerAdapter for FileAdapter {
         }
         Ok(out)
     }
+
+    fn agent_tool_specs(&self) -> Vec<ToolSpec> {
+        vec![
+            ToolSpec {
+                name: "file_get_issue".into(),
+                description: "Read the current tracker record for the issue this session is \
+                              working on."
+                    .into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }),
+            },
+            ToolSpec {
+                name: "file_add_comment".into(),
+                description: "Append a comment to the tracker record for the issue this session \
+                              is working on."
+                    .into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "body": { "type": "string", "description": "Markdown comment body." }
+                    },
+                    "required": ["body"],
+                    "additionalProperties": false
+                }),
+            },
+            ToolSpec {
+                name: "file_update_issue_state".into(),
+                description: "Move the issue this session is working on into a named state. Use \
+                              this to hand the work off when you are done."
+                    .into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "state_name": {
+                            "type": "string",
+                            "description": "Target state name, for example `Human Review`."
+                        }
+                    },
+                    "required": ["state_name"],
+                    "additionalProperties": false
+                }),
+            },
+        ]
+    }
+
+    async fn execute_agent_tool(
+        &self,
+        name: &str,
+        arguments: &Json,
+        context: &ToolContext,
+    ) -> ToolResult {
+        // The issue is server-side state: the agent supplies arguments, never a target ticket.
+        let id = context.issue.id.clone();
+        match name {
+            "file_get_issue" => match self.fetch_issues_by_ids(std::slice::from_ref(&id)).await {
+                Ok(issues) => match issues.into_iter().next() {
+                    Some(issue) => ToolResult::ok_with(
+                        format!("{} is in state `{}`", issue.identifier, issue.state),
+                        json!({
+                            "identifier": issue.identifier,
+                            "title": issue.title,
+                            "state": issue.state,
+                            "labels": issue.labels,
+                        }),
+                    ),
+                    None => ToolResult::err(format!("issue `{id}` is no longer in scope")),
+                },
+                Err(e) => ToolResult::err(e.to_string()),
+            },
+
+            "file_add_comment" => {
+                let Some(body) = arguments.get("body").and_then(|v| v.as_str()) else {
+                    return ToolResult::err("`body` is required and must be a string");
+                };
+                if body.trim().is_empty() {
+                    return ToolResult::err("`body` must not be empty");
+                }
+                match self.mutate_record(&id, |record| {
+                    let comments = record
+                        .entry("comments")
+                        .or_insert_with(|| Json::Array(Vec::new()));
+                    match comments.as_array_mut() {
+                        Some(list) => {
+                            list.push(json!({ "body": body }));
+                            Ok(())
+                        }
+                        None => Err("`comments` exists but is not an array".to_string()),
+                    }
+                }) {
+                    Ok(()) => ToolResult::ok("comment recorded"),
+                    Err(e) => ToolResult::err(e),
+                }
+            }
+
+            "file_update_issue_state" => {
+                let Some(state) = arguments.get("state_name").and_then(|v| v.as_str()) else {
+                    return ToolResult::err("`state_name` is required and must be a string");
+                };
+                if state.trim().is_empty() {
+                    return ToolResult::err("`state_name` must not be empty");
+                }
+                match self.mutate_record(&id, |record| {
+                    record.insert("state".into(), Json::String(state.trim().to_string()));
+                    Ok(())
+                }) {
+                    Ok(()) => ToolResult::ok(format!("state set to `{}`", state.trim())),
+                    Err(e) => ToolResult::err(e),
+                }
+            }
+
+            other => ToolResult::unsupported(other),
+        }
+    }
 }
 
 /// One record in the backing JSON document.
@@ -279,6 +443,143 @@ mod tests {
         {"id": "4", "title": "No identifier", "state": "Todo"}
       ]
     }"#;
+
+    fn context(id: &str, identifier: &str) -> ToolContext {
+        ToolContext {
+            issue: Issue {
+                id: id.into(),
+                identifier: identifier.into(),
+                title: "Test issue".into(),
+                state: "Todo".into(),
+                native_ref: None,
+                description: None,
+                priority: None,
+                branch_name: None,
+                url: None,
+                assignee_id: None,
+                labels: Vec::new(),
+                blocked_by: Vec::new(),
+                dispatchable: true,
+                created_at: None,
+                updated_at: None,
+            },
+        }
+    }
+
+    fn state_of(adapter: &FileAdapter, id: &str) -> String {
+        let document: Json =
+            serde_json::from_str(&std::fs::read_to_string(&adapter.path).unwrap()).unwrap();
+        document["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|record| record["id"] == json!(id))
+            .unwrap()["state"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn the_state_tool_moves_the_issue_so_a_local_run_can_hand_off() {
+        // Without a write path nothing can move a ticket out of an active state, so every local
+        // run ends in the continuation guard rather than a handoff.
+        let (_dir, adapter) = write_doc(DOC);
+        let result = adapter
+            .execute_agent_tool(
+                "file_update_issue_state",
+                &json!({ "state_name": "Human Review" }),
+                &context("1", "MT-1"),
+            )
+            .await;
+        assert!(result.success, "{}", result.output);
+        assert_eq!(state_of(&adapter, "1"), "Human Review");
+        // Only the addressed record changes.
+        assert_eq!(state_of(&adapter, "2"), "In Progress");
+    }
+
+    #[tokio::test]
+    async fn tools_act_only_on_the_session_issue() {
+        // Issue identity is server-side state. An argument that looks like a different ticket is
+        // just an unknown argument, not a way to reach one.
+        let (_dir, adapter) = write_doc(DOC);
+        let result = adapter
+            .execute_agent_tool(
+                "file_update_issue_state",
+                &json!({ "state_name": "Done", "id": "2", "identifier": "MT-2" }),
+                &context("1", "MT-1"),
+            )
+            .await;
+        assert!(result.success, "{}", result.output);
+        assert_eq!(state_of(&adapter, "1"), "Done");
+        assert_eq!(state_of(&adapter, "2"), "In Progress");
+    }
+
+    #[tokio::test]
+    async fn a_comment_is_appended_and_unmodelled_fields_survive() {
+        let (_dir, adapter) = write_doc(
+            r#"{"issues": [{"id": "1", "identifier": "MT-1", "title": "One", "state": "Todo",
+                            "operator_notes": {"keep": "me"}}]}"#,
+        );
+        let result = adapter
+            .execute_agent_tool(
+                "file_add_comment",
+                &json!({ "body": "opened a PR" }),
+                &context("1", "MT-1"),
+            )
+            .await;
+        assert!(result.success, "{}", result.output);
+
+        let document: Json =
+            serde_json::from_str(&std::fs::read_to_string(&adapter.path).unwrap()).unwrap();
+        let record = &document["issues"][0];
+        assert_eq!(record["comments"][0]["body"], json!("opened a PR"));
+        // The document is rewritten wholesale, so anything this adapter does not model must
+        // survive the round trip.
+        assert_eq!(record["operator_notes"]["keep"], json!("me"));
+    }
+
+    #[tokio::test]
+    async fn tool_failures_are_reported_without_touching_the_document() {
+        let (_dir, adapter) = write_doc(DOC);
+        let before = std::fs::read_to_string(&adapter.path).unwrap();
+
+        for (name, args) in [
+            ("file_update_issue_state", json!({ "state_name": "  " })),
+            ("file_add_comment", json!({})),
+            ("file_nonexistent_tool", json!({})),
+        ] {
+            let result = adapter
+                .execute_agent_tool(name, &args, &context("1", "MT-1"))
+                .await;
+            assert!(!result.success, "{name} unexpectedly succeeded");
+        }
+
+        // An unknown issue fails too, rather than creating a record.
+        let missing = adapter
+            .execute_agent_tool(
+                "file_update_issue_state",
+                &json!({ "state_name": "Done" }),
+                &context("nope", "MT-9"),
+            )
+            .await;
+        assert!(!missing.success);
+        assert_eq!(std::fs::read_to_string(&adapter.path).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn the_get_tool_reads_the_current_record() {
+        let (_dir, adapter) = write_doc(DOC);
+        let result = adapter
+            .execute_agent_tool("file_get_issue", &json!({}), &context("1", "MT-1"))
+            .await;
+        assert!(result.success, "{}", result.output);
+        let data = result.data.unwrap();
+        assert_eq!(data["identifier"], json!("MT-1"));
+        // State keeps its provider-native spelling; only labels are normalized.
+        assert_eq!(data["state"], json!("Todo"));
+        assert_eq!(data["labels"], json!(["ready"]));
+    }
 
     #[tokio::test]
     async fn empty_state_list_short_circuits() {

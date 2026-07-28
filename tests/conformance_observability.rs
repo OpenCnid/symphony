@@ -147,6 +147,43 @@ async fn issue_endpoint_returns_detail_and_404s_for_unknown_issues() {
 }
 
 #[tokio::test]
+async fn a_suspended_issue_is_still_reachable_through_the_issue_endpoint() {
+    // The state endpoint names a suspended issue as the reason nothing is progressing, so the
+    // per-issue endpoint is the operator's next stop. It used to 404 there -- a suspended issue is
+    // in neither the running nor the retry map -- which is precisely when the detail is wanted.
+    let fixture = Fixture::new();
+    fixture.write_issues(json!([issue_record("MT-1", "In Progress")]));
+    fixture.write_workflow_spec(&WorkflowSpec {
+        behavior: "complete",
+        poll_interval_ms: 100,
+        max_continuations_per_issue: 1,
+        ..Default::default()
+    });
+
+    let (service, api, server) = start(&fixture).await;
+
+    let detail = wait_for(SETTLE, "detail for the suspended issue", || async {
+        let response = api.get("/api/v1/MT-1").await;
+        if response.status() != 200 {
+            return None;
+        }
+        let detail = response.json::<Json>().await.unwrap();
+        (detail["status"] == json!("suspended")).then_some(detail)
+    })
+    .await;
+
+    assert_eq!(detail["issue_identifier"], json!("MT-1"));
+    assert_eq!(detail["issue_id"], json!("id-MT-1"));
+    assert!(detail["workspace"]["path"]
+        .as_str()
+        .unwrap()
+        .ends_with("MT-1"));
+
+    server.shutdown();
+    service.stop().await;
+}
+
+#[tokio::test]
 async fn refresh_endpoint_queues_a_cycle() {
     let fixture = Fixture::new();
     fixture.write_issues(json!([]));

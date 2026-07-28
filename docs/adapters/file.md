@@ -102,6 +102,32 @@ Both operations return an empty result without touching the file when given an e
 
 ## Agent tools
 
-None. The `file` adapter advertises no provider-native tools, so an agent working a `file`-backed
-issue cannot mutate the queue. If you need the agent to report progress, have it write to the
-workspace and read the result yourself.
+Three, mirroring the `linear` adapter so a workflow written against one runs against the other:
+
+| Tool | Arguments | Effect |
+| --- | --- | --- |
+| `file_get_issue` | none | Returns the current record for this session's issue |
+| `file_add_comment` | `body` | Appends `{ "body": ... }` to the record's `comments` array |
+| `file_update_issue_state` | `state_name` | Sets the record's `state` |
+
+Without a write path nothing can move a ticket out of an active state, and every run ends in the
+[continuation guard](../backends/claude-code.md#the-continuation-guard) instead of a handoff. **A
+workflow prompt should end by calling `file_update_issue_state`.**
+
+The tools carry the same guarantees as every other provider-native tool:
+
+- **The issue is server-side state.** The agent supplies arguments only; a `id` or `identifier`
+  argument is an unknown argument, not a way to reach a different ticket.
+- **Only advertised names execute.** Anything else returns a structured failure and the session
+  continues.
+- A failure — blank `state_name`, a missing `body`, an issue no longer in the document — is
+  reported to the agent and leaves the file untouched.
+
+Writes re-read the document, edit it as raw JSON and rewrite it through a temporary file plus a
+rename. Fields this adapter does not model survive untouched, and an interrupted write cannot
+truncate the queue.
+
+> [!NOTE]
+> There is no file locking. The document is assumed to have one Symphony writing it; concurrent
+> agents on *different* issues are serialized by the orchestrator's single authority, but an
+> external process editing the same file at the same moment can lose an update.

@@ -65,3 +65,17 @@ Labels: {% for label in issue.labels %}`{{ label }}` {% endfor %}
 
 Make the smallest change that solves the issue, add a test that would fail without it, and run the
 test suite before you finish.
+
+## Finishing
+
+You are running unattended. Nobody will read a question, so never ask for confirmation or hand a
+follow-up action to a human — decide, act, and record what you did.
+
+When the work is done, or you are genuinely blocked:
+
+1. Call `file_add_comment` with what you changed and anything a reviewer needs to know. If you are
+   blocked, say precisely what is missing.
+2. Call `file_update_issue_state` with `Human Review`.
+
+**The run does not end until you move the issue.** Symphony re-dispatches an issue that stays in an
+active state, so leaving it in place starts another agent on the same work.

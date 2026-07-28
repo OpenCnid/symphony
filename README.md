@@ -142,10 +142,10 @@ already contains it.
 | `codex` (default) | SPEC.md §10 | Codex app-server over JSON-RPC/stdio. What core conformance targets |
 | `claude_code` | [docs/backends/claude-code.md](docs/backends/claude-code.md) | Claude Code CLI in headless mode. Ships an MCP bridge so tracker tools work without giving the agent your credential |
 
-> [!WARNING]
-> Do not run the `claude_code` backend on a workstation where you are also using Claude Code
-> interactively — it has been observed to crash the interactive session. See
-> [co-existing with an interactive Claude Code](docs/backends/claude-code.md#co-existing-with-an-interactive-claude-code).
+Starting Symphony from inside an interactive Claude Code session used to destabilise that session:
+the agent inherited `CLAUDECODE` and `CLAUDE_CODE_SESSION_ID` and presented as the *same* session.
+Symphony now strips that namespace before launch — see
+[co-existing with an interactive Claude Code](docs/backends/claude-code.md#co-existing-with-an-interactive-claude-code).
 
 **A workflow prompt must move the ticket.** Symphony re-dispatches after every clean worker exit
 (SPEC.md §7.1); an issue that never leaves an active state would otherwise loop forever, spawning an
@@ -156,7 +156,7 @@ agent process each pass. `agent.max_continuations_per_issue` bounds that and rep
 
 | Kind | Profile | Use for |
 | --- | --- | --- |
-| `file` | [docs/adapters/file.md](docs/adapters/file.md) | Local runs, demos, CI, a checked-in work queue |
+| `file` | [docs/adapters/file.md](docs/adapters/file.md) | Local runs, demos, CI, a checked-in work queue. Ships three scoped agent tools |
 | `linear` | [docs/adapters/linear.md](docs/adapters/linear.md) | Production. Ships three scoped agent tools |
 
 Symphony reads from trackers; it does not write to them. Ticket mutations happen through

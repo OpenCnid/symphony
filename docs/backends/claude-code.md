@@ -111,35 +111,49 @@ Set `expose_tracker_tools: false` to turn the bridge off entirely.
 
 ## Co-existing with an interactive Claude Code
 
-**Running the `claude_code` backend on the same machine and user account as an interactive Claude
-Code session has been observed to crash the interactive session.**
+Running the backend beside an interactive Claude Code session was observed to destabilise the
+interactive session. The cause turned out to be **inherited environment**, and Symphony now removes
+it.
 
-Symphony repeatedly launches fresh Claude Code processes. Each one reads and writes state that an
-interactive session is also using — `~/.claude.json`, the session index, plugin state, and the OS
-keychain. Rapid concurrent access to that shared state is the most plausible cause; the failure has
-been reproduced but not root-caused to a specific file, so treat the mitigations below as
-defence-in-depth rather than a proven fix.
+A Claude Code session marks its environment: `CLAUDECODE=1` says "this process runs under Claude
+Code", and `CLAUDE_CODE_SESSION_ID` / `CLAUDE_CODE_HOST_SESSION_ID` name the session itself. Any
+process started from inside that session inherits them — including Symphony, if you launch it from a
+terminal the app opened, from an agent shell, or from a hook. Symphony then passed them to the
+`claude` it spawned, and the child did not start a fresh session: it presented as **the same
+session**, so two processes drove one session identity at once.
 
-The behaviour that made it acute was an unbounded continuation loop — see
+`agent::claude_code::inherited_session_vars` strips `CLAUDECODE`, the `CLAUDE_CODE_*` namespace,
+`CLAUDE_PID`, `CLAUDE_EFFORT` and `CLAUDE_CONFIG_DIR` from the agent's environment before launch.
+Matching is by prefix, not a fixed list, because that namespace grows with the CLI and inheriting an
+unrecognised member is the same bug again.
+
+**Auth is deliberately untouched.** `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN` and the
+`ANTHROPIC_*` endpoint settings are how you authenticate a headless agent, so they pass through.
+Anything stripped can be restored deliberately through `claude.env`, which is applied afterwards.
+
+Verified by
+`conformance_claude_code::another_sessions_identity_is_not_inherited_by_the_agent`, which fails
+without the fix, and by a live run driven from inside an interactive session with no disturbance.
+
+The behaviour that made the original failure acute was an unbounded continuation loop — see
 [the continuation guard](#the-continuation-guard) below, which now bounds it.
 
-In rough order of effectiveness:
+Remaining hardening, in rough order of value:
 
-1. **Run it somewhere else.** A container, VM, or dedicated OS user is the only mitigation that
-   fully removes the shared state. This is the recommended production posture anyway
+1. **Run it somewhere else.** A container, VM, or dedicated OS user removes the shared config
+   directory and keychain entirely. This is the recommended production posture anyway
    (`docs/SECURITY.md`).
 2. **`claude.no_session_persistence: true`.** Symphony owns retry and continuation scheduling and
    never uses `--resume`, so persisted sessions buy nothing — and this removes the session-index
    writes.
 3. **`claude.bare: true`.** Skips hooks, LSP, plugin sync, auto-memory, background prefetches,
-   keychain reads and `CLAUDE.md` auto-discovery — nearly all of the contended surface. The cost:
-   auth becomes strictly `ANTHROPIC_API_KEY` (or `apiKeyHelper` via `--settings`); an OAuth login is
-   never read. Only usable when an API key is available to the child.
+   keychain reads and `CLAUDE.md` auto-discovery. The cost: auth becomes strictly
+   `ANTHROPIC_API_KEY` (or `apiKeyHelper` via `--settings`); an OAuth login is never read. Only
+   usable when an API key is available to the child.
 4. **Keep `agent.max_concurrent_agents` low** (1–2). Each agent is a full Node process.
 
-Neither `no_session_persistence` nor `bare` is enabled by default, because both change behaviour
-(`bare` changes *auth*) and neither has been verified against a co-resident interactive session on
-this machine.
+Neither `no_session_persistence` nor `bare` is on by default, because both change behaviour and
+`bare` changes *auth*.
 
 ## The continuation guard
 

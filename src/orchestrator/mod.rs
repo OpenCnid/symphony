@@ -1195,14 +1195,22 @@ impl Orchestrator {
             .retry_attempts
             .iter()
             .find(|(_, entry)| entry.identifier.eq_ignore_ascii_case(wanted));
+        // A suspended issue is in neither map, but it is the one an operator is most likely to
+        // look up: the state endpoint just named it as the reason nothing is progressing.
+        let suspended = self
+            .suspended
+            .iter()
+            .find(|(_, (identifier, _))| identifier.eq_ignore_ascii_case(wanted));
 
         let issue_id = running
             .map(|(id, _)| id.clone())
-            .or_else(|| retrying.map(|(id, _)| id.clone()))?;
+            .or_else(|| retrying.map(|(id, _)| id.clone()))
+            .or_else(|| suspended.map(|(id, _)| id.clone()))?;
 
         let resolved_identifier = running
             .map(|(_, e)| e.identifier.clone())
             .or_else(|| retrying.map(|(_, e)| e.identifier.clone()))
+            .or_else(|| suspended.map(|(_, (identifier, _))| identifier.clone()))
             .unwrap_or_else(|| wanted.to_string());
 
         let workspace_path = running
@@ -1222,6 +1230,8 @@ impl Orchestrator {
                 "running"
             } else if retrying.is_some() {
                 "retrying"
+            } else if suspended.is_some() {
+                "suspended"
             } else {
                 "idle"
             },
