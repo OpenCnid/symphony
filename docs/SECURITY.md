@@ -26,10 +26,39 @@ VM isolation you put around the process. Symphony assumes:
 | Workspace directory names contain only `[A-Za-z0-9._-]`, with a stable 80-bit digest appended whenever sanitization changes the identifier | `model::workspace_key` |
 | Every hook is bounded by `hooks.timeout_ms`, and hook output is truncated before it reaches logs | `hooks::run` |
 | Killing a session kills the whole process tree, so a terminated run cannot leave an unsupervised agent behind | `shell::kill_tree` |
+| The launcher shell is never Windows' WSL `bash.exe`, so hooks and agents cannot run on a different machine than the workspace | `shell::is_foreign_shell` |
+| A tree kill is skipped once the child has exited, so a recycled PID cannot be killed by mistake | `shell::kill_tree` |
+| An issue that keeps finishing without changing state is suspended instead of spawning agent processes forever | `Orchestrator::record_continuation` |
+| Provider-native tools for Claude Code execute host-side behind a loopback, token-authenticated bridge scoped to one issue | `agent::bridge` |
 | Adapter-declared secret environment variables are removed from the agent's process environment | `shell::command` |
 | Provider-native tools execute in the Symphony process with its own credential; the agent receives results, never a token | `src/tracker/` |
 | Externally controlled text is HTML-escaped in the dashboard, and only `http(s)` tracker URLs become links | `http::dashboard` |
 | The HTTP extension binds loopback by default | `http::serve` |
+
+## Claude Code backend
+
+`claude.permission_mode` defaults to **`bypassPermissions`**: the agent may run commands and edit
+files without prompting. That is a deliberate choice for unattended operation — a headless agent
+that must ask cannot finish — but it means **the isolation around the process is doing all of the
+work**. Run it in a container, VM or dedicated OS user, not on your workstation.
+
+Narrower alternatives, in decreasing order of authority: `acceptEdits` (file edits without
+prompting, other tools still checked), `dontAsk`, `plan`. In headless mode a denied tool is recorded
+in `result.permission_denials` and the agent works around it, so a narrower mode degrades capability
+rather than stalling the run. Symphony surfaces each denial as an `approval_required` event so the
+lost authority stays visible.
+
+Two further controls worth setting: `claude.max_budget_usd` is a hard per-session spend ceiling, and
+`claude.disallowed_tools` removes specific tools outright.
+
+**Tracker credentials still never reach the agent.** Provider-native tools are served over the
+Symphony MCP bridge — a loopback endpoint with a per-session bearer token, where the tool executes
+in the Symphony process and only the result travels back. Issue context is server-side state, so the
+agent cannot redirect a tool at a different ticket. Details in
+[backends/claude-code.md](backends/claude-code.md#provider-native-tracker-tools-the-mcp-bridge).
+
+**Do not run it beside an interactive Claude Code session** — see
+[the co-existence warning](backends/claude-code.md#co-existing-with-an-interactive-claude-code).
 
 ## Approval and user-input policy
 

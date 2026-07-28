@@ -25,7 +25,8 @@ use crate::workspace::WorkspaceManager;
 
 use state::{
     AttemptsView, CountsView, IssueDetail, OrchestratorState, RefreshAck, RetryEntry, RetryingView,
-    RunningEntry, RunningView, Snapshot, Termination, TokensView, TotalsView, WorkspaceView,
+    RunningEntry, RunningView, Snapshot, SuspendedView, Termination, TokensView, TotalsView,
+    WorkspaceView,
 };
 
 /// Fixed delay for the continuation retry scheduled after a clean worker exit.
@@ -237,6 +238,13 @@ pub struct Orchestrator {
     dispatch_counts: HashMap<String, u32>,
     /// Most recent failure reason per issue, surfaced as `last_error`.
     last_errors: HashMap<String, String>,
+    /// Consecutive clean-exit continuations per issue, with the state they were observed in.
+    continuations: HashMap<String, (u32, String)>,
+    /// Issues whose continuation loop tripped the guard, with the state at trip time.
+    ///
+    /// A suspended issue is skipped by dispatch until its tracker state changes, which is the
+    /// signal that something actually moved and the loop is no longer spinning.
+    suspended: HashMap<String, (String, String)>,
 }
 
 impl Orchestrator {
@@ -263,6 +271,8 @@ impl Orchestrator {
                 rx,
                 dispatch_counts: HashMap::new(),
                 last_errors: HashMap::new(),
+                continuations: HashMap::new(),
+                suspended: HashMap::new(),
             },
             handle,
         ))
@@ -468,14 +478,30 @@ impl Orchestrator {
         if self.state.running.contains_key(&issue.id) || self.state.claimed.contains(&issue.id) {
             return false;
         }
+        if self.is_suspended(issue) {
+            return false;
+        }
         if self.state.available_slots() == 0 {
             return false;
         }
         self.state.running_in_state(&issue.state) < config.agent.limit_for_state(&issue.state)
     }
 
+    /// Whether the continuation guard is currently holding this issue back.
+    ///
+    /// The trip is scoped to the state the issue was in: any state change clears it, so an operator
+    /// moving the ticket (or the agent finally moving it) resumes work immediately.
+    fn is_suspended(&self, issue: &Issue) -> bool {
+        self.suspended
+            .get(&issue.id)
+            .is_some_and(|(_, state)| *state == issue.normalized_state())
+    }
+
     /// Whether a retry may re-dispatch, ignoring this issue's own claim (SPEC.md section 16.6).
     fn retry_dispatch_allowed(&self, issue: &Issue) -> bool {
+        if self.is_suspended(issue) {
+            return false;
+        }
         let config = &self.effective.config;
         issue.state_matches(&config.tracker.active_states)
             && !issue.state_matches(&config.tracker.terminal_states)
@@ -558,6 +584,8 @@ impl Orchestrator {
 
         let restart_count = self.dispatch_counts.entry(issue_id.clone()).or_insert(0);
         *restart_count += 1;
+        // Dispatching means the issue moved on from whatever tripped the guard.
+        self.suspended.remove(&issue_id);
 
         tracing::info!(
             issue_id = %issue_id,
@@ -585,6 +613,7 @@ impl Orchestrator {
                 last_codex_message: String::new(),
                 tokens: TokenCounts::default(),
                 last_reported: TokenCounts::default(),
+                cost_usd: 0.0,
                 turn_count: 0,
                 retry_attempt: attempt,
                 started_at: Utc::now(),
@@ -674,9 +703,9 @@ impl Orchestrator {
         }
     }
 
-    /// Kill sessions with no agent activity inside `codex.stall_timeout_ms`.
+    /// Kill sessions with no agent activity inside the backend's stall window.
     fn reconcile_stalled_runs(&mut self) {
-        let stall_timeout_ms = self.effective.config.codex.stall_timeout_ms;
+        let stall_timeout_ms = self.effective.config.stall_timeout_ms();
         if stall_timeout_ms == 0 {
             return;
         }
@@ -752,10 +781,13 @@ impl Orchestrator {
         };
 
         self.state.codex_totals.ended_seconds += entry.elapsed_seconds(Instant::now());
+        // Roll the ended session's spend into the aggregate before its entry is dropped.
+        self.state.codex_totals.cost_usd += entry.cost_usd;
 
         let identifier = entry.identifier.clone();
         let url = entry.issue.url.clone();
         let session_id = entry.session_id.clone();
+        let last_state = entry.issue.normalized_state();
         let next_attempt = entry.retry_attempt.unwrap_or(0).saturating_add(1);
 
         match entry.termination {
@@ -809,7 +841,9 @@ impl Orchestrator {
                         outcome = "completed",
                         "worker exited normally"
                     );
-                    self.schedule_retry(issue_id, 1, identifier, url, None, true);
+                    if self.record_continuation(&issue_id, &identifier, &last_state) {
+                        self.schedule_retry(issue_id, 1, identifier, url, None, true);
+                    }
                 }
 
                 WorkerOutcome::Cancelled => {
@@ -840,6 +874,62 @@ impl Orchestrator {
                 }
             },
         }
+    }
+
+    /// Count a clean-exit continuation and decide whether to keep looping.
+    ///
+    /// Returns `false` once an issue has continued `agent.max_continuations_per_issue` times
+    /// without leaving its state -- at which point re-dispatching is spinning, not working, and
+    /// each pass costs another agent process.
+    fn record_continuation(&mut self, issue_id: &str, identifier: &str, state: &str) -> bool {
+        let cap = self.effective.config.agent.max_continuations_per_issue;
+
+        let entry = self
+            .continuations
+            .entry(issue_id.to_string())
+            .or_insert_with(|| (0, state.to_string()));
+        if entry.1 != state {
+            // The issue moved; that is progress, not a loop.
+            *entry = (0, state.to_string());
+        }
+        entry.0 += 1;
+        let count = entry.0;
+
+        if cap == 0 {
+            return true;
+        }
+
+        if count > cap {
+            self.continuations.remove(issue_id);
+            self.suspended.insert(
+                issue_id.to_string(),
+                (identifier.to_string(), state.to_string()),
+            );
+            self.state.claimed.remove(issue_id);
+            tracing::error!(
+                issue_id = %issue_id,
+                issue_identifier = %identifier,
+                state = %state,
+                continuations = count - 1,
+                outcome = "suspended",
+                reason = "continuation guard tripped",
+                "issue keeps finishing without leaving its state; suspending dispatch until it moves"
+            );
+            return false;
+        }
+
+        if cap >= 4 && count == cap / 2 {
+            tracing::warn!(
+                issue_id = %issue_id,
+                issue_identifier = %identifier,
+                state = %state,
+                continuations = count,
+                cap,
+                outcome = "degraded",
+                "issue is looping without changing state; it will be suspended at the cap"
+            );
+        }
+        true
     }
 
     /// Create or replace a retry entry (SPEC.md section 8.4).
@@ -1056,19 +1146,33 @@ impl Orchestrator {
             .collect();
         retrying.sort_by_key(|row| row.due_at);
 
+        let mut suspended: Vec<SuspendedView> = self
+            .suspended
+            .iter()
+            .map(|(issue_id, (identifier, state))| SuspendedView {
+                issue_id: issue_id.clone(),
+                issue_identifier: identifier.clone(),
+                state: state.clone(),
+            })
+            .collect();
+        suspended.sort_by(|a, b| a.issue_identifier.cmp(&b.issue_identifier));
+
         Snapshot {
             generated_at: Utc::now(),
             counts: CountsView {
                 running: running.len(),
                 retrying: retrying.len(),
+                suspended: suspended.len(),
             },
             running,
             retrying,
+            suspended,
             codex_totals: TotalsView {
                 input_tokens: self.state.codex_totals.tokens.input_tokens,
                 output_tokens: self.state.codex_totals.tokens.output_tokens,
                 total_tokens: self.state.codex_totals.tokens.total_tokens,
                 seconds_running: self.state.seconds_running(now),
+                cost_usd: self.state.total_cost_usd(),
             },
             rate_limits: self.state.codex_rate_limits.clone(),
             validation_error: self.state.last_validation_error.clone(),

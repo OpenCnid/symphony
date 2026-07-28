@@ -27,6 +27,11 @@ pub const DEFAULT_MAX_CONCURRENT_AGENTS: usize = 10;
 pub const DEFAULT_MAX_TURNS: u32 = 20;
 /// Default ceiling for failure-driven retry backoff, in milliseconds.
 pub const DEFAULT_MAX_RETRY_BACKOFF_MS: u64 = 300_000;
+/// Default cap on consecutive continuations while an issue stays in one state.
+///
+/// Generous enough that a real workflow moves the ticket long before it trips, low enough that a
+/// workflow which never moves tickets cannot spawn agent processes indefinitely.
+pub const DEFAULT_MAX_CONTINUATIONS_PER_ISSUE: u32 = 25;
 /// Default coding-agent launch command.
 pub const DEFAULT_CODEX_COMMAND: &str = "codex app-server";
 /// Default request/response timeout during startup and sync requests, in milliseconds.
@@ -127,15 +132,57 @@ impl HookName {
     }
 }
 
+/// Which coding-agent backend the execution layer drives.
+///
+/// SPEC.md section 10 targets the Codex app-server, which stays the default so core conformance is
+/// unaffected. `claude_code` is an extension that drives the Claude Code CLI in headless mode; the
+/// orchestration, workspace and tracker layers are identical either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AgentKind {
+    /// Codex app-server over JSON-RPC/stdio (SPEC.md section 10).
+    #[default]
+    Codex,
+    /// Claude Code CLI in headless `--print` mode over newline-delimited JSON.
+    ClaudeCode,
+}
+
+impl AgentKind {
+    /// Stable name used in config, logs and the JSON API.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Codex => "codex",
+            Self::ClaudeCode => "claude_code",
+        }
+    }
+
+    /// Parse a configured `agent.kind` value.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_lowercase().replace('-', "_").as_str() {
+            "codex" => Some(Self::Codex),
+            "claude_code" | "claude" | "claudecode" => Some(Self::ClaudeCode),
+            _ => None,
+        }
+    }
+}
+
 /// Scheduling limits (SPEC.md section 5.3.5).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentConfig {
+    /// Which coding-agent backend to launch. Extension; defaults to `codex`.
+    pub kind: AgentKind,
     /// Global cap on simultaneously running agents.
     pub max_concurrent_agents: usize,
     /// Cap on coding-agent turns inside one worker session.
     pub max_turns: u32,
     /// Ceiling applied to failure-driven exponential backoff, in milliseconds.
     pub max_retry_backoff_ms: u64,
+    /// Extension: consecutive clean-exit continuations allowed while an issue stays in one state.
+    ///
+    /// SPEC.md section 7.1 re-dispatches after every clean worker exit, so an issue that never
+    /// leaves an active state loops forever -- spawning a fresh agent process each time. That is
+    /// correct when the workflow eventually moves the ticket, and a process storm when it does not.
+    /// `0` disables the guard and restores strict spec behavior.
+    pub max_continuations_per_issue: u32,
     /// Per-state concurrency overrides, keyed by normalized state name.
     pub max_concurrent_agents_by_state: BTreeMap<String, usize>,
 }
@@ -176,6 +223,91 @@ pub struct CodexConfig {
     pub auto_approve: bool,
 }
 
+/// Permission modes accepted by `claude --permission-mode`.
+pub const CLAUDE_PERMISSION_MODES: &[&str] = &[
+    "acceptEdits",
+    "auto",
+    "bypassPermissions",
+    "manual",
+    "dontAsk",
+    "plan",
+];
+
+/// Default Claude Code permission mode.
+///
+/// Symphony runs unattended, so the agent is granted the authority it needs to finish the work.
+/// See `docs/SECURITY.md` -- this is the setting that most needs a real sandbox around it.
+pub const DEFAULT_CLAUDE_PERMISSION_MODE: &str = "bypassPermissions";
+/// Default Claude Code executable.
+pub const DEFAULT_CLAUDE_COMMAND: &str = "claude";
+
+/// Claude Code launch settings (extension; the `claude` front-matter section).
+///
+/// Unlike `codex.command`, which is a shell command line, `claude.command` is the program to
+/// execute: Symphony builds the argument list itself, so there is no shell to quote through and
+/// killing the session kills the agent directly.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClaudeConfig {
+    /// Claude Code executable, resolved on `PATH`.
+    pub command: String,
+    /// `--model`. Omitted when absent.
+    pub model: Option<String>,
+    /// `--effort`. Omitted when absent.
+    pub effort: Option<String>,
+    /// `--permission-mode`.
+    pub permission_mode: String,
+    /// `--tools`: restrict the built-in tool set. `Some(vec![])` disables all tools.
+    pub tools: Option<Vec<String>>,
+    /// `--allowedTools`.
+    pub allowed_tools: Vec<String>,
+    /// `--disallowedTools`.
+    pub disallowed_tools: Vec<String>,
+    /// `--append-system-prompt`.
+    pub append_system_prompt: Option<String>,
+    /// `--add-dir` entries granting tool access outside the workspace.
+    pub add_dirs: Vec<String>,
+    /// `--settings` (path or JSON string).
+    pub settings: Option<String>,
+    /// `--max-budget-usd`: hard spend ceiling per session.
+    pub max_budget_usd: Option<f64>,
+    /// Additional MCP server definitions passed through to `--mcp-config`.
+    pub mcp_config: Vec<Json>,
+    /// `--strict-mcp-config`: ignore MCP servers from user/project settings.
+    pub strict_mcp_config: bool,
+    /// Expose the selected tracker adapter's tools over the Symphony MCP bridge.
+    ///
+    /// The bridge keeps the tracker credential inside the Symphony process: the agent calls a tool,
+    /// Symphony executes it host-side and returns only the result.
+    pub expose_tracker_tools: bool,
+    /// Maximum silence interval while a turn stream is active, in milliseconds.
+    pub turn_timeout_ms: u64,
+    /// Startup handshake timeout, in milliseconds.
+    pub read_timeout_ms: u64,
+    /// Orchestrator-side stall window; `0` disables stall detection.
+    pub stall_timeout_ms: u64,
+    /// Escape hatch for flags Symphony does not model.
+    pub extra_args: Vec<String>,
+    /// Pass `--no-session-persistence`, so runs are not written to the shared session index.
+    ///
+    /// Symphony owns retry and continuation scheduling and never uses `--resume`, so persisted
+    /// sessions buy nothing here -- and every headless run writing to the same on-disk state an
+    /// interactive Claude Code is using is a contention source. Recommended when the two share a
+    /// machine. See `docs/SECURITY.md`.
+    pub no_session_persistence: bool,
+    /// Pass `--bare`: skip hooks, LSP, plugin sync, auto-memory, background prefetches, keychain
+    /// reads and `CLAUDE.md` auto-discovery.
+    ///
+    /// This is the strongest isolation from a co-resident interactive session, because it removes
+    /// nearly all of the shared state the two would otherwise both touch. The cost is that auth
+    /// becomes strictly `ANTHROPIC_API_KEY` (or `apiKeyHelper` via `--settings`) -- an OAuth login
+    /// is never read -- so only enable it when an API key is available to the child.
+    pub bare: bool,
+    /// Extra environment variables set on the agent process.
+    ///
+    /// Useful for per-deployment isolation knobs Symphony does not model directly.
+    pub env: Vec<(String, String)>,
+}
+
 /// HTTP server extension settings (SPEC.md section 13.7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ServerConfig {
@@ -198,11 +330,37 @@ pub struct ServiceConfig {
     pub agent: AgentConfig,
     /// Coding-agent launch and protocol settings.
     pub codex: CodexConfig,
+    /// Claude Code launch settings (used when `agent.kind` is `claude_code`).
+    pub claude: ClaudeConfig,
     /// HTTP server extension settings.
     pub server: ServerConfig,
 }
 
 impl ServiceConfig {
+    /// Silence window for an active turn stream, for whichever backend is selected.
+    pub fn turn_timeout_ms(&self) -> u64 {
+        match self.agent.kind {
+            AgentKind::Codex => self.codex.turn_timeout_ms,
+            AgentKind::ClaudeCode => self.claude.turn_timeout_ms,
+        }
+    }
+
+    /// Startup/handshake timeout, for whichever backend is selected.
+    pub fn read_timeout_ms(&self) -> u64 {
+        match self.agent.kind {
+            AgentKind::Codex => self.codex.read_timeout_ms,
+            AgentKind::ClaudeCode => self.claude.read_timeout_ms,
+        }
+    }
+
+    /// Orchestrator-side stall window, for whichever backend is selected. `0` disables detection.
+    pub fn stall_timeout_ms(&self) -> u64 {
+        match self.agent.kind {
+            AgentKind::Codex => self.codex.stall_timeout_ms,
+            AgentKind::ClaudeCode => self.claude.stall_timeout_ms,
+        }
+    }
+
     /// Run the resolution pipeline over a parsed workflow definition.
     pub fn from_workflow(workflow: &WorkflowDefinition) -> Result<Self, ConfigError> {
         let cfg = &workflow.config;
@@ -215,6 +373,7 @@ impl ServiceConfig {
             hooks: hooks_config(cfg)?,
             agent: agent_config(cfg)?,
             codex: codex_config(cfg)?,
+            claude: claude_config(cfg)?,
             server: server_config(cfg)?,
         })
     }
@@ -318,6 +477,14 @@ fn hooks_config(cfg: &JsonMap<String, Json>) -> Result<HooksConfig, ConfigError>
 fn agent_config(cfg: &JsonMap<String, Json>) -> Result<AgentConfig, ConfigError> {
     let section = section(cfg, "agent")?;
 
+    let kind = match opt_string(&section, "agent.kind", "kind")? {
+        None => AgentKind::default(),
+        Some(raw) => AgentKind::parse(&raw).ok_or_else(|| ConfigError::InvalidValue {
+            key: "agent.kind".into(),
+            message: format!("must be `codex` or `claude_code`, got `{raw}`"),
+        })?,
+    };
+
     let max_concurrent_agents = positive_u64(
         &section,
         "agent.max_concurrent_agents",
@@ -332,6 +499,18 @@ fn agent_config(cfg: &JsonMap<String, Json>) -> Result<AgentConfig, ConfigError>
         "max_retry_backoff_ms",
     )?
     .unwrap_or(DEFAULT_MAX_RETRY_BACKOFF_MS);
+    // `0` is meaningful (guard disabled), so this is read as a plain integer.
+    let max_continuations_per_issue = match section.get("max_continuations_per_issue") {
+        None | Some(Json::Null) => DEFAULT_MAX_CONTINUATIONS_PER_ISSUE,
+        Some(value) => {
+            let n = value.as_i64().ok_or_else(|| ConfigError::InvalidType {
+                key: "agent.max_continuations_per_issue".into(),
+                expected: "an integer",
+                found: json_kind(value).into(),
+            })?;
+            n.max(0) as u32
+        }
+    };
 
     // Invalid entries are ignored rather than fatal (SPEC.md section 5.3.5).
     let mut by_state = BTreeMap::new();
@@ -348,9 +527,11 @@ fn agent_config(cfg: &JsonMap<String, Json>) -> Result<AgentConfig, ConfigError>
     }
 
     Ok(AgentConfig {
+        kind,
         max_concurrent_agents,
         max_turns,
         max_retry_backoff_ms,
+        max_continuations_per_issue,
         max_concurrent_agents_by_state: by_state,
     })
 }
@@ -416,6 +597,118 @@ fn codex_config(cfg: &JsonMap<String, Json>) -> Result<CodexConfig, ConfigError>
         read_timeout_ms,
         stall_timeout_ms,
         auto_approve,
+    })
+}
+
+fn claude_config(cfg: &JsonMap<String, Json>) -> Result<ClaudeConfig, ConfigError> {
+    let section = section(cfg, "claude")?;
+
+    let command = match opt_string(&section, "claude.command", "command")? {
+        Some(command) if command.trim().is_empty() => {
+            return Err(ConfigError::InvalidValue {
+                key: "claude.command".into(),
+                message: "must not be empty".into(),
+            })
+        }
+        Some(command) => command,
+        None => DEFAULT_CLAUDE_COMMAND.to_string(),
+    };
+
+    let permission_mode = opt_string(&section, "claude.permission_mode", "permission_mode")?
+        .unwrap_or_else(|| DEFAULT_CLAUDE_PERMISSION_MODE.to_string());
+    if !CLAUDE_PERMISSION_MODES.contains(&permission_mode.as_str()) {
+        return Err(ConfigError::InvalidValue {
+            key: "claude.permission_mode".into(),
+            message: format!(
+                "must be one of {}, got `{permission_mode}`",
+                CLAUDE_PERMISSION_MODES.join(", ")
+            ),
+        });
+    }
+
+    let max_budget_usd =
+        match section.get("max_budget_usd") {
+            None | Some(Json::Null) => None,
+            Some(value) => Some(value.as_f64().filter(|n| *n > 0.0).ok_or_else(|| {
+                ConfigError::InvalidValue {
+                    key: "claude.max_budget_usd".into(),
+                    message: "must be a positive number".into(),
+                }
+            })?),
+        };
+
+    // Each entry is either a path to an MCP config file or an inline JSON object; both are passed
+    // through to `--mcp-config` untouched so operators can use whatever Claude Code accepts.
+    let mcp_config = match section.get("mcp_config") {
+        None | Some(Json::Null) => Vec::new(),
+        Some(Json::Array(items)) => items.clone(),
+        Some(other) => vec![other.clone()],
+    };
+
+    Ok(ClaudeConfig {
+        command,
+        model: opt_string(&section, "claude.model", "model")?,
+        effort: opt_string(&section, "claude.effort", "effort")?,
+        permission_mode,
+        tools: string_list(&section, "claude.tools", "tools")?,
+        allowed_tools: string_list(&section, "claude.allowed_tools", "allowed_tools")?
+            .unwrap_or_default(),
+        disallowed_tools: string_list(&section, "claude.disallowed_tools", "disallowed_tools")?
+            .unwrap_or_default(),
+        append_system_prompt: opt_string(
+            &section,
+            "claude.append_system_prompt",
+            "append_system_prompt",
+        )?,
+        add_dirs: string_list(&section, "claude.add_dirs", "add_dirs")?.unwrap_or_default(),
+        settings: opt_string(&section, "claude.settings", "settings")?,
+        max_budget_usd,
+        mcp_config,
+        strict_mcp_config: opt_bool(&section, "claude.strict_mcp_config", "strict_mcp_config")?
+            .unwrap_or(false),
+        expose_tracker_tools: opt_bool(
+            &section,
+            "claude.expose_tracker_tools",
+            "expose_tracker_tools",
+        )?
+        .unwrap_or(true),
+        turn_timeout_ms: positive_u64(&section, "claude.turn_timeout_ms", "turn_timeout_ms")?
+            .unwrap_or(DEFAULT_TURN_TIMEOUT_MS),
+        read_timeout_ms: positive_u64(&section, "claude.read_timeout_ms", "read_timeout_ms")?
+            .unwrap_or(DEFAULT_READ_TIMEOUT_MS),
+        stall_timeout_ms: match section.get("stall_timeout_ms") {
+            None | Some(Json::Null) => DEFAULT_STALL_TIMEOUT_MS,
+            Some(value) => {
+                let n = value.as_i64().ok_or_else(|| ConfigError::InvalidType {
+                    key: "claude.stall_timeout_ms".into(),
+                    expected: "an integer",
+                    found: json_kind(value).into(),
+                })?;
+                n.max(0) as u64
+            }
+        },
+        extra_args: string_list(&section, "claude.extra_args", "extra_args")?.unwrap_or_default(),
+        no_session_persistence: opt_bool(
+            &section,
+            "claude.no_session_persistence",
+            "no_session_persistence",
+        )?
+        .unwrap_or(false),
+        bare: opt_bool(&section, "claude.bare", "bare")?.unwrap_or(false),
+        env: match section.get("env") {
+            None | Some(Json::Null) => Vec::new(),
+            Some(Json::Object(map)) => map
+                .iter()
+                .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string())))
+                .collect(),
+            Some(other) => {
+                return Err(ConfigError::InvalidType {
+                    key: "claude.env".into(),
+                    expected: "an object of string values",
+                    found: json_kind(other).into(),
+                })
+            }
+        },
     })
 }
 

@@ -39,17 +39,19 @@ pub fn resolve() -> Option<Shell> {
 }
 
 fn detect() -> Option<Shell> {
-    for name in ["bash", "sh"] {
-        if let Some(program) = find_executable(name) {
-            return Some(Shell {
-                program,
-                args: vec!["-lc".to_string()],
-                posix: true,
-            });
-        }
+    let posix = ["bash", "sh"]
+        .into_iter()
+        .find_map(|name| find_executable_where(name, |path| !is_foreign_shell(path)))
+        .or_else(known_windows_bash);
+    if let Some(program) = posix {
+        return Some(Shell {
+            program,
+            args: vec!["-lc".to_string()],
+            posix: true,
+        });
     }
 
-    // Windows hosts without Git Bash / WSL still need a working hook runner. This is the
+    // Windows hosts without Git Bash still need a working hook runner. This is the
     // implementation-defined fallback documented in README.md.
     if cfg!(windows) {
         if let Some(program) = find_executable("cmd") {
@@ -62,6 +64,74 @@ fn detect() -> Option<Shell> {
     }
 
     None
+}
+
+/// Reject a shell that would not run on the host Symphony is managing.
+///
+/// Windows ships `bash.exe` twice as the **WSL** launcher: in the system directory, and as a Store
+/// app-execution alias under `WindowsApps`. Both are real POSIX shells, so a naive `PATH` probe
+/// picks one ahead of Git Bash — but they execute inside a Linux VM with its own filesystem and its
+/// own installed tools. Hooks would run against a different machine than the one holding the
+/// workspace, every Windows path in `WORKFLOW.md` would be meaningless inside it, and the agent CLI
+/// Symphony is configured to launch may not exist there at all. The failure is silent and
+/// confusing: the shell starts, the script runs, and nothing it does is visible on the host.
+///
+/// Refusing them lets a Git Bash win, and leaves a WSL-only host on the documented `cmd /C`
+/// fallback, which at least runs where the workspace is.
+fn is_foreign_shell(path: &Path) -> bool {
+    if !cfg!(windows) {
+        return false;
+    }
+    let Some(dir) = path.parent() else {
+        return false;
+    };
+    foreign_shell_dirs()
+        .iter()
+        .any(|known| same_path(dir, known))
+}
+
+/// Directories whose `bash.exe` is a WSL launcher rather than a shell for this host.
+fn foreign_shell_dirs() -> Vec<PathBuf> {
+    let root = PathBuf::from(
+        std::env::var_os("SystemRoot").unwrap_or_else(|| OsString::from(r"C:\Windows")),
+    );
+    let mut dirs: Vec<PathBuf> = ["System32", "Sysnative", "SysWOW64"]
+        .iter()
+        .map(|sub| root.join(sub))
+        .collect();
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        dirs.push(PathBuf::from(local).join(r"Microsoft\WindowsApps"));
+    }
+    dirs
+}
+
+/// Compare two paths for equality, case-insensitively on Windows.
+fn same_path(a: &Path, b: &Path) -> bool {
+    if cfg!(windows) {
+        a.as_os_str().eq_ignore_ascii_case(b.as_os_str())
+    } else {
+        a == b
+    }
+}
+
+/// Git Bash installs to a fixed location but does not put itself on `PATH`, so probe the usual
+/// spots before giving up on a POSIX shell and dropping to `cmd /C`.
+fn known_windows_bash() -> Option<PathBuf> {
+    if !cfg!(windows) {
+        return None;
+    }
+    ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"]
+        .iter()
+        .filter_map(std::env::var_os)
+        .flat_map(|base| {
+            let base = PathBuf::from(base);
+            [
+                base.join(r"Git\bin\bash.exe"),
+                base.join(r"Git\usr\bin\bash.exe"),
+                base.join(r"Programs\Git\bin\bash.exe"),
+            ]
+        })
+        .find(|candidate| candidate.is_file())
 }
 
 /// Build a shell command that runs `script` with `cwd` as the working directory.
@@ -92,17 +162,29 @@ pub fn command(shell: &Shell, script: &str, cwd: &Path, stripped_env: &[String])
 /// is sufficient.
 pub async fn kill_tree(child: &mut tokio::process::Child) {
     #[cfg(windows)]
-    if let Some(pid) = child.id() {
-        let _ = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            Command::new("taskkill")
-                .args(["/T", "/F", "/PID", &pid.to_string()])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status(),
-        )
-        .await;
+    {
+        // Only escalate to a tree kill while the process is genuinely still running.
+        //
+        // `taskkill /T /F` acts on a PID, and Windows recycles PIDs aggressively. Killing the tree
+        // of a PID that has already exited can therefore terminate an unrelated process that has
+        // since inherited the number -- on a developer machine that could be the operator's own
+        // editor or agent. `try_wait` reaps an exited child (after which `id()` is `None`), so this
+        // narrows the window to the microseconds between the check and the kill.
+        let still_running = matches!(child.try_wait(), Ok(None));
+        if still_running {
+            if let Some(pid) = child.id() {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    Command::new("taskkill")
+                        .args(["/T", "/F", "/PID", &pid.to_string()])
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status(),
+                )
+                .await;
+            }
+        }
     }
 
     let _ = child.kill().await;
@@ -122,6 +204,11 @@ fn is_env_name(name: &str) -> bool {
 
 /// Locate an executable on `PATH`, honouring `PATHEXT` on Windows.
 pub fn find_executable(name: &str) -> Option<PathBuf> {
+    find_executable_where(name, |_| true)
+}
+
+/// `find_executable`, but skipping candidates the caller rejects and continuing along `PATH`.
+fn find_executable_where(name: &str, accept: impl Fn(&Path) -> bool) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     let extensions = executable_extensions();
 
@@ -133,7 +220,7 @@ pub fn find_executable(name: &str) -> Option<PathBuf> {
             let mut candidate = OsString::from(name);
             candidate.push(ext);
             let full = dir.join(candidate);
-            if full.is_file() {
+            if full.is_file() && accept(&full) {
                 return Some(full);
             }
         }
@@ -169,6 +256,51 @@ mod tests {
         let shell = resolve().expect("a launcher shell must exist on a supported host");
         assert!(shell.program.is_file());
         assert!(!shell.args.is_empty());
+    }
+
+    #[test]
+    fn the_wsl_launcher_is_never_chosen_as_the_launcher_shell() {
+        // `C:\Windows\System32\bash.exe` is the WSL launcher. It is a real POSIX shell, so a naive
+        // PATH probe selects it ahead of Git Bash -- and then every hook runs inside a Linux VM
+        // where the workspace path from `WORKFLOW.md` does not exist.
+        for dir in foreign_shell_dirs() {
+            assert_eq!(
+                is_foreign_shell(&dir.join("bash.exe")),
+                cfg!(windows),
+                "{}",
+                dir.display()
+            );
+        }
+
+        let shell = resolve().expect("a launcher shell must exist on a supported host");
+        assert!(
+            !is_foreign_shell(&shell.program),
+            "resolved a foreign shell: {}",
+            shell.describe()
+        );
+    }
+
+    #[tokio::test]
+    async fn the_launcher_shell_can_write_to_a_host_path() {
+        // The regression this pins: a shell that runs somewhere other than the host cannot see the
+        // workspace, so an absolute host path in a hook script fails to open.
+        let shell = resolve().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("written");
+        let target = if shell.posix {
+            marker.display().to_string().replace('\\', "/")
+        } else {
+            marker.display().to_string()
+        };
+        let out = command(&shell, &format!("echo ok > \"{target}\""), dir.path(), &[])
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            marker.is_file(),
+            "{} could not write to a host path: {out:?}",
+            shell.describe()
+        );
     }
 
     #[tokio::test]

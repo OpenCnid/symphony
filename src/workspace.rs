@@ -108,7 +108,7 @@ impl WorkspaceManager {
             if !outcome.is_ok() {
                 // The directory was brand new, so removing it is safe and avoids leaving a
                 // half-bootstrapped workspace behind (SPEC.md section 9.3).
-                let _ = std::fs::remove_dir_all(&workspace.path);
+                let _ = remove_dir_all_retrying(&workspace.path).await;
                 return Err(hooks::fatal_error(HookName::AfterCreate, &outcome));
             }
         }
@@ -179,7 +179,7 @@ impl WorkspaceManager {
         let _: HookOutcome =
             hooks::run(&self.hooks, HookName::BeforeRemove, &path, issue_identifier).await;
 
-        match std::fs::remove_dir_all(&path) {
+        match remove_dir_all_retrying(&path).await {
             Ok(()) => tracing::info!(
                 issue_identifier = %issue_identifier,
                 workspace = %path.display(),
@@ -193,6 +193,34 @@ impl WorkspaceManager {
                 reason = %e,
                 "workspace cleanup failed"
             ),
+        }
+    }
+}
+
+/// How many times to attempt a workspace removal before reporting it as failed.
+const REMOVE_ATTEMPTS: u32 = 20;
+/// Delay between removal attempts.
+const REMOVE_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// `remove_dir_all` with a bounded retry.
+///
+/// Windows releases a terminated process's handles asynchronously, so a directory that was a
+/// child's `cwd` stays locked for a short window after `wait` returns and removal fails with
+/// `ERROR_SHARING_VIOLATION`. Every workspace removal follows a `before_remove` hook (or, on the
+/// rollback path, a failed `after_create`), so without this a hook-using workflow would leak every
+/// workspace it ever cleaned up. One retry is enough in practice; the budget is generous because
+/// cleanup is not latency-critical.
+async fn remove_dir_all_retrying(path: &Path) -> std::io::Result<()> {
+    let mut attempt = 1;
+    loop {
+        match std::fs::remove_dir_all(path) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if attempt >= REMOVE_ATTEMPTS => return Err(e),
+            Err(_) => {
+                attempt += 1;
+                tokio::time::sleep(REMOVE_RETRY_DELAY).await;
+            }
         }
     }
 }
@@ -368,6 +396,33 @@ mod tests {
         mgr.create_for_issue("A-1").await.unwrap();
         mgr.cleanup_for_issue("A-1").await;
         assert!(!root.path().join("A-1").exists());
+    }
+
+    #[tokio::test]
+    async fn removal_of_a_missing_path_succeeds_immediately() {
+        let root = tempfile::tempdir().unwrap();
+        remove_dir_all_retrying(&root.path().join("never-existed"))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn removal_gives_up_instead_of_retrying_forever() {
+        // A regular file can never be removed by `remove_dir_all`, so this exhausts the budget.
+        // The three cleanup tests above cover the race the retry exists for -- on Windows they
+        // fail without it, because a hook's `cwd` stays locked briefly after the hook is reaped.
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("not-a-directory");
+        std::fs::write(&file, b"x").unwrap();
+
+        let started = std::time::Instant::now();
+        let err = remove_dir_all_retrying(&file).await.unwrap_err();
+        assert_ne!(err.kind(), std::io::ErrorKind::NotFound);
+        assert!(
+            started.elapsed() < REMOVE_RETRY_DELAY * (REMOVE_ATTEMPTS + 4),
+            "retry budget was not bounded"
+        );
+        assert!(file.is_file(), "the file must be left alone");
     }
 
     #[tokio::test]

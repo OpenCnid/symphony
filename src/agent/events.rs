@@ -106,6 +106,8 @@ pub struct AgentEvent {
     pub usage: Option<TokenUsage>,
     /// Latest rate-limit payload carried by this event, when present.
     pub rate_limits: Option<Json>,
+    /// Cumulative session spend in USD, when the backend reports it (Claude Code does).
+    pub cost_usd: Option<f64>,
 }
 
 impl AgentEvent {
@@ -124,6 +126,7 @@ impl AgentEvent {
             message: payload.map(humanize).unwrap_or_default(),
             usage: payload.and_then(extract_token_usage),
             rate_limits: payload.and_then(extract_rate_limits),
+            cost_usd: None,
         }
     }
 
@@ -142,6 +145,7 @@ impl AgentEvent {
             message: truncate_for_log(&single_line(&message.into()), MAX_SUMMARY_CHARS),
             usage: None,
             rate_limits: None,
+            cost_usd: None,
         }
     }
 }
